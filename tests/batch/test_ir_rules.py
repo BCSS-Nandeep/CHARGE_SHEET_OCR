@@ -1,0 +1,78 @@
+"""The rule reader on a generated, template-shaped Word report (no real document, no model)."""
+
+from pathlib import Path
+
+import pytest
+
+docx = pytest.importorskip("docx")
+
+from app.ir_standard.docx_markdown import docx_to_markdown  # noqa: E402
+from ocr_batch import irmap  # noqa: E402
+from ocr_batch.ir_rules import rule_map_markdown  # noqa: E402
+
+
+def _table(doc, rows):
+    t = doc.add_table(rows=len(rows), cols=len(rows[0]))
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            cell = t.cell(r, c)
+            cell.text = ""
+            for i, part in enumerate(text.split("**")):  # text between ** ** is bold
+                if part:
+                    cell.paragraphs[0].add_run(part).bold = bool(i % 2)
+
+
+def _report(path: Path) -> Path:
+    d = docx.Document()
+    d.add_paragraph("1. INDIVIDUAL PARTICULARS")
+    _table(d, [["1.", "First name", "Ravi Kumar"], ["2.", "Father", "Suresh"], ["3.", "Age", "30"],
+               ["4.", "Nationality", "India"], ["5.", "Present address", "H.No 1, Alwal"]])
+    d.add_paragraph("2. UNIQUE IDENTIFIERS")
+    _table(d, [["1.", "Mobile number", "9876543210"], ["2.", "PAN card", ""]])
+    d.add_paragraph("4. SOCIO / ECONOMIC PROFILE")
+    _table(d, [["", "Marital Status", "Married", "**Unmarried**", ""], ["", "Occupation", "Govt Job", "Student", "**Hawker**"]])
+    d.add_paragraph("16. ARREST PARTICULARS")
+    _table(d, [["", "Date of arrest", "07-08-2025"], ["", "Crime No. & Sec of law", "166/2025"],
+               ["", "Police Station", "Alwal PS"], ["", "Dist/Unit", "Medchal"]])
+    d.add_paragraph("24. PRESENT WHEREABOUTS")
+    _table(d, [["a", "☐ In jail", "From Where sent", "Crime No."], ["d", "☐ **Normal life**", "", ""]])
+    d.save(path)
+    return path
+
+
+def test_reads_labelled_rows_bold_choices_and_blank_cells(tmp_path):
+    md = docx_to_markdown(_report(tmp_path / "ir.docx"))
+    std = rule_map_markdown(md)
+    s = std["sections"]
+    assert s["s01_individual_particulars"]["name_first"] == "Ravi Kumar"
+    assert s["s01_individual_particulars"]["father_name"] == "Suresh"
+    assert s["s02_unique_identifiers"]["mobile_number"] == "9876543210"
+    assert s["s02_unique_identifiers"]["pan_card"] is None  # an empty cell stays empty
+    assert s["s16_arrest_particulars"]["police_station"] == "Alwal PS"
+    # bold marks the answer; a column heading ("From Where sent") is never taken as a value
+    assert s["s24_present_whereabouts"]["status"]["selected"] == "Normal life"
+    assert s["s24_present_whereabouts"]["jail_from_where_sent"] in (None, "")
+    # a bold word that is not a listed option is kept as written, not dropped and not replaced by an option
+    occ = s["s04_socio_economic_profile"]["occupation"]
+    assert occ["selected"] is None and occ["other"] == "Hawker"
+
+
+def test_end_to_end_ir54_columns(tmp_path):
+    std = rule_map_markdown(docx_to_markdown(_report(tmp_path / "ir.docx")))
+    m = irmap.to_ir54(std, {"cctns_ps_name": "Alwal", "cctns_district": "Medchal"})
+    main = m["main"]
+    assert main["Name_of_Accused"] == "Ravi Kumar" and main["Father_Name"] == "Suresh"
+    assert main["Nationality"] == "Indian" and main["Mobile_No"] == "9876543210"
+    assert main["Cr_No"] == "166/2025"
+    assert main["Police_Station"] == "Alwal" and m["provenance"]["Police_Station"].startswith("cctns:")
+    assert m["ocr_values"]["Police_Station"] == "Alwal PS"
+    assert "PAN_No" not in main and "Aadhar_No" not in main  # nothing printed, nothing invented
+
+
+def test_text_that_is_not_in_the_report_is_removed_by_the_validator(tmp_path):
+    md = docx_to_markdown(_report(tmp_path / "ir.docx"))
+    std = rule_map_markdown(md)
+    # every non-empty text value of section 1 can be found in the report text
+    for key, value in std["sections"]["s01_individual_particulars"].items():
+        if isinstance(value, str):
+            assert value.lower() in md.lower(), key

@@ -1,0 +1,101 @@
+"""Key fields of a charge sheet (district, police station, Cr.No, dates, charge sheet no, sections). Standard library only.
+
+Taken from the labelled fields the OCR service found; when a layout prints them in one line instead (old CCTNS v1 cover
+pages: "Dist: X, P.S: Y, Year: 2021, FIR No.172/21, Dtd: 26-10-2021") they are read from the page text. ``sources`` records
+which way each value was found. Nothing is guessed: a key that is not printed is simply absent.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional
+
+_DATE = r"\d{1,2}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{2,4}"
+
+
+def _norm_label(s: Any) -> str:
+    return re.sub(r"[^a-z]", "", str(s or "").lower())
+
+
+def _field(fields: List[Dict[str, Any]], *names: str) -> Optional[str]:
+    want = [_norm_label(n) for n in names]
+    for f in fields:
+        if f.get("label") and _norm_label(f["label"]) in want and str(f.get("value") or "").strip():
+            return " ".join(str(f["value"]).split())
+    for f in fields:
+        if f.get("label") and any(_norm_label(f["label"]).startswith(w) for w in want) and str(f.get("value") or "").strip():
+            return " ".join(str(f["value"]).split())
+    return None
+
+
+def _clean(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    v = re.sub(r"\s+", " ", v).strip(" ,.;:-")
+    return v or None
+
+
+def extract_keys(fields: List[Dict[str, Any]], text: str) -> Dict[str, Any]:
+    flat = re.sub(r"\s+", " ", text or "")
+    keys: Dict[str, Optional[str]] = {
+        "district": _field(fields, "District"),
+        "police_station": _field(fields, "Police Station", "P.S.", "PS"),
+        "cr_no": _field(fields, "Cr. No.", "Cr No", "Crime No", "FIR No", "Cr.No"),
+        "year": _field(fields, "Year"),
+        "fir_date": _field(fields, "Dated", "FIR Date", "Date of FIR"),
+        "chargesheet_no": _field(fields, "Charge sheet No.", "Chargesheet No", "Final Report No"),
+        "chargesheet_date": _field(fields, "Date", "Charge sheet Date", "Chargesheet Date"),
+        "sections": _field(fields, "Act/Sections", "Acts and Sections", "Act & Sections", "Sections"),
+    }
+    sources = {k: "field" for k, v in keys.items() if v}
+
+    def fill(name: str, value: Optional[str]) -> None:
+        value = _clean(value)
+        if value and not keys.get(name):
+            keys[name] = value
+            sources[name] = "text"
+
+    # one-line cover: "Dist: Medak, P.S: Manoharabad, Year: 2021, FIR No.172/21, Dtd: 26-10-2021"
+    # separators vary between forms: "P.S:" / "PS." / "P.S,", "FIR No." / "FIR.No.", "Dtd" / "Dated" / "Date";
+    # the FIR number may carry its year ("74/2020", "172/21") or be printed alone ("121"), then the printed Year applies
+    m = re.search(
+        r"Dist\s*[:.]?\s*(?P<d>[A-Za-z][A-Za-z .()'-]{2,40}?)\s*[,.]?\s*P\s*\.?\s*S\s*[:.,]?\s*(?P<ps>[A-Za-z][A-Za-z .()'-]{2,40}?)\s*[,.]?"
+        r"\s*Year\s*[:.]?\s*(?P<y>\d{4})\s*,?\s*(?:FIR|Cr)\s*\.?\s*No\.?\s*[:.]?\s*(?P<n>\d{1,5})(?:\s*/\s*(?P<yy>\d{2,4}))?"
+        rf"(?:\s*,?\s*(?:Dtd|Dated|Date)\s*[:.]?\s*(?P<dt>{_DATE}))?", flat, re.I)
+    if m:
+        fill("district", m["d"])
+        fill("police_station", m["ps"])
+        fill("year", m["y"])
+        fill("cr_no", f"{m['n']}/{m['yy'] or m['y']}")
+        fill("fir_date", m["dt"])
+    if not keys["cr_no"]:
+        m = re.search(r"(?:Cr\.?\s*No|Crime\s*No|FIR\s*No)\.?\s*[:.]?\s*(\d{1,5})\s*/\s*(\d{2,4})", flat, re.I)
+        if m:
+            fill("cr_no", f"{m[1]}/{m[2]}")
+    if not keys["police_station"]:
+        m = re.search(r"P\.?\s*S\.?\s*[:.]\s*([A-Za-z][A-Za-z .()'-]{2,40}?)(?=\s*[,;]|\s{2,}|\s+(?:Year|FIR|Cr|Dist)\b|$)", flat)
+        if m:
+            fill("police_station", m[1])
+    if not keys["chargesheet_date"]:
+        m = re.search(rf"Charge\s*Sheet\s*Date\s*[:.]?\s*({_DATE})", flat, re.I)
+        if m:
+            fill("chargesheet_date", m[1])
+    if not keys["chargesheet_no"]:
+        m = re.search(r"Charge\s*Sheet\s*No\.?\s*[:.]?\s*(\d{1,5}\s*/\s*\d{4})", flat, re.I)
+        if m:
+            fill("chargesheet_no", m[1])
+    if not keys["sections"]:
+        m = re.search(r"Act\s*&?\s*Sections?\s*[:.]?\s*(U\s*/\s*s\.?\s*[^.]{3,80}?(?:Act|NDPS|IPC|BNS)[A-Za-z0-9 .&()/-]{0,30})", flat, re.I)
+        if m:
+            fill("sections", m[1])
+
+    # year printed as 2 digits ("172/21") is completed from the printed Year, or read as 20yy
+    cr = keys.get("cr_no")
+    if cr:
+        n = re.search(r"(\d{1,5})\s*/\s*(\d{2,4})", cr)
+        if n:
+            yy = n[2] if len(n[2]) == 4 else "20" + n[2]
+            keys["cr_no"] = f"{int(n[1])}/{yy}"
+        elif keys.get("year") and re.fullmatch(r"\d{1,5}", cr.strip()):
+            keys["cr_no"] = f"{int(cr)}/{keys['year']}"
+    return {"keys": {k: v for k, v in keys.items() if v}, "sources": sources}

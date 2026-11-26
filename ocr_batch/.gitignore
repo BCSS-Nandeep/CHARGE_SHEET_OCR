@@ -1,0 +1,6 @@
+# local settings and run data of the batch layer: credentials and personal data, never commit
+.env.batch
+*.db
+*.log
+work/
+logs/

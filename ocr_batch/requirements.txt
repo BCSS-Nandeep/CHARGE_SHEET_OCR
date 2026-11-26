@@ -1,0 +1,8 @@
+# What the batch layer itself needs beyond the two OCR services (their own requirements are unchanged).
+# The runner, workers, job queue and file-server access use the standard library only; the manifest reads the database with:
+psycopg2-binary>=2.9
+
+# Both worker types run happily in ONE environment: the CHARGE_SHEET_OCR environment (PaddleOCR + the IR code's imports).
+# Install it first, from vendor/charge_sheet_ocr/requirements.txt plus paddlepaddle and paddleocr, then:
+#   pip install -r ocr_batch/requirements.txt
+# and check with:  python -m ocr_batch doctor --deep

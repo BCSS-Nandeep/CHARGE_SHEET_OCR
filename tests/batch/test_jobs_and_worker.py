@@ -1,0 +1,139 @@
+"""Job queue, file-server signing, file-type detection and the worker loop (no OCR, no network, no database)."""
+
+import json
+import threading
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from ocr_batch import fileserver
+from ocr_batch.common import Outcome, run_worker
+from ocr_batch.config import load_settings
+from ocr_batch.jobs import JobStore
+
+
+def _settings(tmp_path):
+    return load_settings({"BATCH_DATA_DIR": str(tmp_path / "data"), "BATCH_OUTPUT_DIR": str(tmp_path / "out"),
+                          "BATCH_MAX_ATTEMPTS": "2"})
+
+
+def test_manifest_refuses_any_database_but_the_application_one(tmp_path):
+    import pytest
+
+    from ocr_batch import manifest
+
+    s = load_settings({"BATCH_DATA_DIR": str(tmp_path), "BATCH_PG_USER": "u", "BATCH_PG_PASSWORD": "p",
+                       "BATCH_PG_HOST": "127.0.0.1", "BATCH_PG_DATABASE": "some_other_db"})
+    with pytest.raises(RuntimeError, match="works on 'dopams_cctns_v2' only"):
+        manifest.connect_readonly(s)  # refuses before opening any connection
+
+
+def test_every_job_is_claimed_exactly_once_by_parallel_workers(tmp_path):
+    store = JobStore(tmp_path / "jobs.db")
+    store.add_many([{"job_id": f"j{i}", "kind": "ir", "source_path": "x"} for i in range(40)])
+    claimed, lock = [], threading.Lock()
+
+    def work(name):
+        while (row := store.claim("ir", name, 3)) is not None:
+            with lock:
+                claimed.append(row["job_id"])
+
+    threads = [threading.Thread(target=work, args=(f"w{i}",)) for i in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(claimed) == sorted(f"j{i}" for i in range(40))
+
+
+def test_adding_the_manifest_again_never_resets_finished_work(tmp_path):
+    store = JobStore(tmp_path / "jobs.db")
+    job = {"job_id": "a", "kind": "cs", "source_path": "p"}
+    assert store.add_many([job]) == 1
+    row = store.claim("cs", "w", 3)
+    store.finish(row["job_id"], "done")
+    assert store.add_many([job]) == 0
+    assert store.stats()["cs"] == {"done": 1}
+
+
+def test_retry_then_fail_and_stale_requeue(tmp_path):
+    store = JobStore(tmp_path / "jobs.db")
+    store.add_many([{"job_id": "a", "kind": "ir", "source_path": "p"}])
+    store.claim("ir", "w", 2)
+    assert store.retry_or_fail("a", "boom", True, 2) == "pending"  # attempt 1 of 2
+    store.claim("ir", "w", 2)
+    assert store.retry_or_fail("a", "boom", True, 2) == "failed"  # attempts used up
+    assert store.requeue_failed() == 1
+    row = store.claim("ir", "w", 2)
+    assert row["attempts"] == 1
+    assert store.requeue_stale(older_than_seconds=-1, max_attempts=2) == 1  # worker 'died': heartbeat is old enough
+    assert store.stats()["ir"] == {"pending": 1}
+
+
+def test_signing_is_deterministic_and_encodes_the_path():
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    url = "http://files.example:9000/files/interrogations/interrogationreport/ab c"
+    u1, h1 = fileserver.sign_get(url, "AK", "SK", "us-east-1", now)
+    u2, h2 = fileserver.sign_get(url, "AK", "SK", "us-east-1", now)
+    assert (u1, h1) == (u2, h2)
+    assert u1.endswith("/ab%20c")
+    assert h1["x-amz-date"] == "20260102T030405Z"
+    assert h1["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AK/20260102/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
+    _, other = fileserver.sign_get(url, "AK", "OTHER", "us-east-1", now)
+    assert other["Authorization"] != h1["Authorization"]
+
+
+def test_file_type_is_read_from_the_bytes_not_the_name(tmp_path):
+    pdf = tmp_path / "a.bin"; pdf.write_bytes(b"%PDF-1.7 ...")
+    docx = tmp_path / "b.bin"
+    with zipfile.ZipFile(docx, "w") as z:
+        z.writestr("word/document.xml", "<w/>")
+    xlsx = tmp_path / "c.bin"
+    with zipfile.ZipFile(xlsx, "w") as z:
+        z.writestr("xl/workbook.xml", "<w/>")
+    jpg = tmp_path / "d.bin"; jpg.write_bytes(b"\xff\xd8\xff\xe0 junk")
+    doc = tmp_path / "e.bin"; doc.write_bytes(b"\xd0\xcf\x11\xe0 junk")
+    assert [fileserver.detect_kind(p) for p in (pdf, docx, xlsx, jpg, doc)] == ["pdf", "docx", "other", "image", "doc"]
+
+
+def test_worker_processes_skips_duplicates_and_unsupported_files(tmp_path):
+    s = _settings(tmp_path)
+    store = JobStore(s.jobs_db)
+    a, b, c = tmp_path / "a.pdf", tmp_path / "b.pdf", tmp_path / "c.jpg"
+    a.write_bytes(b"%PDF-1.4 same"); b.write_bytes(b"%PDF-1.4 same"); c.write_bytes(b"\xff\xd8\xff junk")
+    store.add_many([{"job_id": f"local:{n}", "kind": "ir", "source_path": str(p), "source_mode": "local", "meta": {"k": n}}
+                    for n, p in (("a", a), ("b", b), ("c", c))])
+    seen = []
+
+    def fn(ctx):
+        seen.append(ctx.job_id)
+        assert ctx.file_kind == "pdf" and ctx.path.suffix == ".pdf" and ctx.meta["k"] in ("a", "b")
+        return Outcome("done", {"processing": {"pipeline": "fake"}}, pages=3, summary={"ok": True})
+
+    run_worker("ir", "ir-test", fn, s, once=True, log=lambda m: None)
+    st = store.stats()["ir"]
+    assert st == {"done": 1, "duplicate": 1, "unsupported": 1}  # identical bytes are processed once
+    assert len(seen) == 1
+    done = store.rows(status="done")[0]
+    result = json.loads((s.output_dir / done["result_path"] / "result.json").read_text(encoding="utf-8"))
+    assert result["schema"] == "ocr_batch_result/1.0" and result["processing"]["pipeline"] == "fake"
+    assert result["source"]["detected_kind"] == "pdf" and result["processing"]["worker"] == "ir-test"
+    assert not list((s.work_dir / "ir-test").iterdir())  # the downloaded copy is removed
+
+
+def test_a_crashing_file_is_retried_then_failed_without_stopping_the_worker(tmp_path):
+    s = _settings(tmp_path)
+    store = JobStore(s.jobs_db)
+    bad, good = tmp_path / "bad.pdf", tmp_path / "good.pdf"
+    bad.write_bytes(b"%PDF-1.4 bad"); good.write_bytes(b"%PDF-1.4 good")
+    store.add_many([{"job_id": "local:bad", "kind": "cs", "source_path": str(bad), "source_mode": "local"},
+                    {"job_id": "local:good", "kind": "cs", "source_path": str(good), "source_mode": "local"}])
+
+    def fn(ctx):
+        if ctx.job_id.endswith("bad"):
+            raise RuntimeError("cannot read page")
+        return Outcome("done", {}, pages=1)
+
+    run_worker("cs", "cs-test", fn, s, once=True, log=lambda m: None)
+    run_worker("cs", "cs-test", fn, s, once=True, log=lambda m: None)  # second pass picks the retry up
+    assert store.stats()["cs"] == {"done": 1, "failed": 1}
+    failed = store.rows(status="failed")[0]
+    assert failed["error"].startswith("RuntimeError") and failed["attempts"] == 2

@@ -1,0 +1,109 @@
+"""Charge-sheet worker process: charge sheets (PDF / DOCX) -> result.json with the raw OCR content.
+
+Run with the CHARGE_SHEET_OCR interpreter, from the vendored service folder (so that ITS ``app`` package is the one imported):
+
+    cd vendor\\charge_sheet_ocr ; <cs python> -m ocr_batch.cs_worker --id cs-1     (PYTHONPATH must contain the repository root)
+
+No schema is imposed: the result keeps every field the service found (label + value as printed), the raw lines, and the
+full text per page. Nothing here imports the IR_OCR ``app`` package.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))  # appended: the vendored ``app`` (current directory) must win over IR_OCR's ``app``
+
+from ocr_batch.config import load_settings  # noqa: E402
+
+_extractor = None
+
+
+def _prepare_env(settings, worker_id: str) -> None:
+    work = settings.work_dir / worker_id
+    work.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("PPSTRUCTURE_ENABLED", "false")
+    # the vendored .env switches the vision model on; on a CPU it needs minutes per page, so it is opt-in here
+    os.environ["VLM_ENABLED"] = "true" if settings.cs_use_vlm else "false"
+    os.environ["UPLOAD_DIR"] = str(work / "uploads")
+    os.environ["RETENTION_DAYS"] = "0"
+    os.environ["STORE_PAGE_TEXT"] = "false"
+    os.environ["ENABLE_AUTH"] = "false"
+    os.environ["OCR_DPI"] = str(settings.ocr_dpi)
+    os.environ["DATABASE_URL"] = f"sqlite:///{(work / 'unused.db').as_posix()}"
+
+
+def _get_extractor():
+    global _extractor
+    if _extractor is None:
+        from app.services.extraction_service import ExtractionService
+
+        _extractor = ExtractionService(db=None)
+    return _extractor
+
+
+def process_cs(ctx):
+    from ocr_batch import validate
+    from ocr_batch.common import Outcome
+
+    ex = _get_extractor()
+    data = ex.process(ctx.path, progress=ctx.progress)
+    payload = data.model_dump(mode="json")
+    pages = len(data.page_summaries)
+    status = data.extraction_status.value
+    texts = getattr(ex, "last_page_texts", {}) or {}
+    raw_text = "\n\n".join(f"[page {n}]\n{t}" for n, t in sorted(texts.items()))
+    raw_doc = None
+    try:
+        raw_doc = ex.last_raw.model_dump(mode="json")
+    except Exception:  # noqa: BLE001
+        pass
+    scanned = sum(1 for p in data.page_summaries if p.text_source != "native")
+    warnings = list(data.extraction_warnings)[:20]
+    if status == "failed" or not raw_text.strip():
+        return Outcome("failed", {"processing": {"pipeline": "charge_sheet_ocr", "status": "failed", "pages": pages,
+                                                 "warnings": warnings}},
+                       pages=pages, error="no usable text could be read", summary={"status": "failed"})
+    from ocr_batch.cs_keys import extract_keys
+
+    keys = extract_keys(payload.get("fields", []), raw_text)
+    expected = {k: ctx.meta.get(k) for k in ("cctns_fir_num", "chargesheet_no", "court_case_num")}
+    found = validate.text_contains_values(raw_text, {"fir_num": expected["cctns_fir_num"],
+                                                      "chargesheet_no": expected["chargesheet_no"],
+                                                      "court_case_num": expected["court_case_num"]})
+    result = {
+        "meta": ctx.meta,
+        "processing": {"pipeline": "charge_sheet_ocr", "status": status, "pages": pages, "pages_ocr": scanned,
+                       "warnings": warnings, "document_type": payload.get("document_info", {}).get("document_type")},
+        "raw": {"text": raw_text, "lines": raw_doc},
+        "ocr": {"payload": payload},
+        "keys": keys,
+        "validation": {"cctns_values_found_in_text": found,
+                       "all_found": bool(found) and all(found.values())},
+    }
+    summary = {"status": status, "pages": pages, "pages_ocr": scanned, "fields": len(payload.get("fields", [])),
+               "cctns_values_found": found}
+    return Outcome("done", result, pages=pages, summary=summary)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--id", default=f"cs-{os.getpid()}")
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--wait", action="store_true")
+    args = ap.parse_args(argv)
+    settings = load_settings()
+    _prepare_env(settings, args.id)
+    from ocr_batch.common import run_worker
+
+    run_worker("cs", args.id, process_cs, settings, once=not args.wait, limit=args.limit)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

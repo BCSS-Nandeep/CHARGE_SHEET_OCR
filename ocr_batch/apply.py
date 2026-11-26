@@ -1,0 +1,369 @@
+"""The loader: writes OCR results into the IR-54 tables, the profile photo store and the charge-sheet OCR table.
+
+DISABLED UNLESS YOU SWITCH IT ON. Nothing in this package calls it by itself. It runs only through
+``python -m ocr_batch apply ... --yes`` AND with the environment variable ``BATCH_ALLOW_DB_WRITES=yes``, and it refuses any
+database but ``dopams_cctns_v2``. ``python -m ocr_batch plan`` shows what it would do without writing anything.
+
+What it does, per IR result (one transaction each; a failure rolls that one report back and the run continues):
+* the same file (media id or SHA-256) is never loaded twice;
+* the crime is found by crime number + police station, the accused by name (``plan.find_matches``);
+* ONE matching IR-54 row   -> only its EMPTY columns are filled (``WHERE column is empty`` is part of every UPDATE, so a value a
+  person typed a second ago is never overwritten); each fill is written to ``Ir_54_OcrFillAudit``;
+* SEVERAL matching rows   -> nothing is written to IR-54 (flagged); NO match -> the report is stored for review and, only with
+  ``--insert-new``, a new IR-54 row is inserted (created_by = 'ocr_batch');
+* child rows (family, associates, previous cases, drugs, ...) are added only when that IR has none of that kind yet;
+* the report itself (provenance, confidence, the full template JSON) goes to ``Ir_54_OcrReports``.
+Charge sheets: one insert-only row per file in ``dopams_app.chargesheet_ocr``.
+Photographs: uploaded once through the Tomcat file API as ``photograph-<case>.<ext>`` in ``uploads/IR_54_Documents/<case>`` (the
+IR-54 documents pattern) and recorded in ``Ir_54_uploaded_documents`` (only if the IR has no photograph yet) and in
+``dopams_app.dopams_uploads`` (entity ``person``) which the profile page already shows.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import mimetypes
+import os
+import re
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from ocr_batch import plan as P
+from ocr_batch import validate as V
+
+ALLOW_ENV = "BATCH_ALLOW_DB_WRITES"
+ACTOR = "ocr_batch"
+IR_REPORTS = 'ir_db."Ir_54_OcrReports"'
+AUDIT = 'ir_db."Ir_54_OcrFillAudit"'
+_EMPTY_WORDS = "('nan','n/a','na','-','--','nil','none','null')"
+
+
+class WritesNotAllowed(RuntimeError):
+    pass
+
+
+def connect_write(settings):
+    """A write connection, only when every guard is satisfied."""
+    import psycopg2
+
+    from ocr_batch.manifest import APP_DATABASE
+
+    if os.environ.get(ALLOW_ENV, "").strip().lower() != "yes":
+        raise WritesNotAllowed(f"database writes are off: set {ALLOW_ENV}=yes (and pass --yes) to allow them")
+    if settings.pg_database != APP_DATABASE and not os.environ.get("BATCH_ALLOW_OTHER_DB"):
+        raise WritesNotAllowed(f"refusing to write to '{settings.pg_database}': this layer works on '{APP_DATABASE}' only")
+    if not (settings.write_pg_user and settings.write_pg_password and settings.pg_host):
+        raise WritesNotAllowed("write login missing: set BATCH_WRITE_PG_USER / BATCH_WRITE_PG_PASSWORD (or the BATCH_PG_* ones)")
+    conn = psycopg2.connect(host=settings.pg_host, port=settings.pg_port, dbname=settings.pg_database, user=settings.write_pg_user,
+                            password=settings.write_pg_password, connect_timeout=15, application_name="ocr_batch_apply")
+    conn.autocommit = False
+    return conn
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------------------------------------------------
+def table_types(cur, schema: str, table: str) -> Dict[str, str]:
+    cur.execute("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema=%s AND table_name=%s", (schema, table))
+    return dict(cur.fetchall())
+
+
+def empty_cond(col: str, data_type: str) -> str:
+    """SQL that is true when the stored value is a placeholder: NULL, blank, 'nan', 'N/A', '-', or a 1900-01-01 date."""
+    if data_type == "date":
+        return f'("{col}" IS NULL OR "{col}" = DATE \'1900-01-01\')'
+    return f'("{col}" IS NULL OR btrim("{col}"::text) = \'\' OR lower(btrim("{col}"::text)) IN {_EMPTY_WORDS})'
+
+
+def _key_cond(target: Dict[str, Any]) -> Tuple[str, List[Any]]:
+    """Equality on the natural key (NULL-safe) used by the IR-54 child tables."""
+    parts, args = [], []
+    for h in ("District_Commissionerate", "Police_Station", "Cr_No", "Name_of_Accused"):
+        parts.append(f'"{h}" IS NOT DISTINCT FROM %s')
+        args.append(target.get(h))
+    return " AND ".join(parts), args
+
+
+def _norm_cr(text: Any) -> Optional[str]:
+    return V.fir_key(text)
+
+
+def case_folder(target: Dict[str, Any]) -> str:
+    """'<District>-<Police Station>-<number>-<year>-<Name>' as the IR-54 documents folders are named."""
+    cr = _norm_cr(target.get("Cr_No")) or str(target.get("Cr_No") or "").replace("/", "-")
+    parts = [target.get("District_Commissionerate"), target.get("Police_Station"), cr.replace("/", "-"), target.get("Name_of_Accused")]
+    name = "-".join(str(p).strip() for p in parts if p)
+    return re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", name).strip()[:180]
+
+
+def _insert(cur, table: str, values: Dict[str, Any], types: Dict[str, str]) -> None:
+    cols = [c for c in values if c in types and values[c] not in (None, "")]
+    if not cols:
+        return
+    col_sql = ", ".join('"' + c + '"' for c in cols)
+    cur.execute(f"INSERT INTO {table} ({col_sql}) VALUES ({', '.join(['%s'] * len(cols))})", [values[c] for c in cols])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# IR reports
+# ---------------------------------------------------------------------------------------------------------------------
+def load_ir(conn, result: Dict[str, Any], insert_new: bool = False) -> Dict[str, Any]:
+    """Load ONE IR result in one transaction. Returns a small summary (no personal data)."""
+    from ocr_batch import irmap
+    from ocr_batch import template_cols as T
+
+    cur = conn.cursor()
+    meta = result.get("meta") or {}
+    media_id = meta.get("media_id") or result.get("job_id")
+    sha = (result.get("source") or {}).get("sha256")
+    std = result.get("standard_ir") or {}
+    if "ocr_values" not in (result.get("ir54") or {}) and std:  # written by an older mapper: map again from the template
+        result["ir54"] = irmap.to_ir54(std, meta)
+    ir54 = result.get("ir54") or {}
+
+    cur.execute(f"SELECT report_id FROM {IR_REPORTS} WHERE media_id = %s OR source_sha256 = %s", (media_id, sha))
+    if cur.fetchone():
+        conn.rollback()
+        return {"status": "already_loaded"}
+
+    main_types = table_types(cur, "ir_db", "ir_54_data")
+    cr_key = V.fir_key(meta.get("cctns_fir_num")) or V.fir_key((ir54.get("ocr_values") or {}).get("Cr_No"))
+    rows = P.fetch_rows(cur, cr_key, with_ctid=True) if cr_key else []
+    d = P.decide(result, rows, list(main_types), include_row=True)
+    action = d["action"]
+    row = d.pop("_row", None)
+
+    target: Optional[Dict[str, Any]] = None   # the IR-54 row this report belongs to
+    filled: List[str] = []
+    if row is not None:                        # exactly one existing row
+        target = {h: row.get(h) for h in P.HEADER_FOR_TARGET}
+        cols = [c for c in d.get("fills", {}) if c in main_types]   # a column the schema update has not added yet is skipped
+        if cols:
+            # lock the row ONCE and test every candidate column for emptiness under that lock, then update them in ONE statement
+            # (every UPDATE gives a row a new physical address, so the row cannot be re-addressed column by column).
+            probe = ", ".join(f'{empty_cond(c, main_types[c])} AS "e{i}", "{c}"::text AS "v{i}"' for i, c in enumerate(cols))
+            cur.execute(f"SELECT {probe} FROM ir_db.ir_54_data WHERE ctid = %s::tid FOR UPDATE", (row["_ctid"],))
+            locked = cur.fetchone()
+            if locked is None:                 # the row was changed by someone between reading and locking: write nothing to it
+                action = "row_changed_skipped"
+            else:
+                to_fill = [(c, locked[2 * i + 1], d["fills"][c]) for i, c in enumerate(cols) if locked[2 * i]]
+                if to_fill:
+                    sets = ", ".join(f'"{c}" = %s' for c, _o, _n in to_fill)
+                    cur.execute(f"UPDATE ir_db.ir_54_data SET {sets} WHERE ctid = %s::tid", [n for _c, _o, n in to_fill] + [row["_ctid"]])
+                    for col, old, new in to_fill:
+                        filled.append(col)
+                        cur.execute(f"INSERT INTO {AUDIT} (report_id, target_table, target_row, column_name, old_value, new_value, source) "
+                                    "VALUES (NULL, 'ir_db.ir_54_data', %s, %s, %s, %s, %s)",
+                                    (json.dumps(target, default=str), col, old, str(new), f"{ACTOR}:{media_id}"))
+    elif action == "stage_new" and insert_new:
+        prop, _extra = P.proposal_of(result)
+        values = {**(ir54.get("main") or {}), **{k: v for k, v in prop.items() if k not in (ir54.get("main") or {})}}
+        values.update({"created_by": ACTOR, "created_at": datetime.datetime.now()})
+        _insert(cur, "ir_db.ir_54_data", values, main_types)
+        target = {h: values.get(h) for h in P.HEADER_FOR_TARGET}
+        action = "inserted_new"
+
+    # the report itself
+    cur.execute(
+        f"""INSERT INTO {IR_REPORTS} (media_id, source_sha256, interrogation_report_id, crime_id, person_id, "IR_of_Accused",
+              "District_Commissionerate", "Police_Station", "Cr_No", "Name_of_Accused", confidence, ir54_action, cross_check,
+              review_flags, template_json, raw_text, pipeline)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING report_id""",
+        (media_id, sha, meta.get("report_id"), meta.get("crime_id"), meta.get("person_id"),
+         (target or {}).get("IR_of_Accused"), (target or {}).get("District_Commissionerate"), (target or {}).get("Police_Station"),
+         (target or {}).get("Cr_No"), (target or {}).get("Name_of_Accused"),
+         (result.get("validation") or {}).get("confidence"), action,
+         json.dumps((result.get("validation") or {}).get("checks")), json.dumps((result.get("validation") or {}).get("review_flags")),
+         json.dumps(std), (result.get("raw") or {}).get("text"), (result.get("processing") or {}).get("pipeline")))
+    report_id = cur.fetchone()[0]
+    if filled:
+        cur.execute(f"UPDATE {AUDIT} SET report_id = %s WHERE report_id IS NULL AND source = %s", (report_id, f"{ACTOR}:{media_id}"))
+
+    # child tables: only when that IR has none of that kind yet
+    added: Dict[str, int] = {}
+    if target is not None and std:
+        kc, kargs = _key_cond(target)
+        child_sets: Dict[str, List[Dict[str, Any]]] = dict(T.child_rows(std))
+        ch = ir54.get("children") or {}
+        if ch.get("social_media"):
+            child_sets["Ir_54_socialmedia"] = [dict(r) for r in ch["social_media"]]
+        passport = (ir54.get("ocr_values") or {}).get("Passport_No")
+        if passport:
+            child_sets["Ir_54_passport"] = [{"Passport_No": passport}]
+        for table, recs in child_sets.items():
+            types = table_types(cur, "ir_db", table)
+            if not types:
+                continue                      # the schema update has not been applied for this table
+            cur.execute(f'SELECT 1 FROM ir_db."{table}" WHERE {kc} LIMIT 1', kargs)
+            if cur.fetchone():
+                continue                      # the IR already has rows of this kind: leave them
+            for n, rec in enumerate(recs, start=1):
+                vals = {**{h: target.get(h) for h in P.HEADER_FOR_TARGET}, "row_no": n, **rec, "created_by": ACTOR,
+                        "created_at": datetime.datetime.now()}
+                _insert(cur, f'ir_db."{table}"', vals, types)
+            added[table] = len(recs)
+            cur.execute(f"INSERT INTO {AUDIT} (report_id, target_table, target_row, column_name, old_value, new_value, source) "
+                        "VALUES (%s, %s, %s, '*rows*', NULL, %s, %s)",
+                        (report_id, f"ir_db.{table}", json.dumps(target, default=str), str(len(recs)), f"{ACTOR}:{media_id}"))
+    conn.commit()
+    return {"status": "loaded", "action": action, "filled_columns": filled, "child_rows_added": added, "report_id": report_id}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# charge sheets
+# ---------------------------------------------------------------------------------------------------------------------
+def load_chargesheet(conn, result: Dict[str, Any]) -> Dict[str, Any]:
+    """One insert-only row per charge sheet OCR (a file already stored is skipped)."""
+    from ocr_batch.cs_keys import extract_keys
+
+    cur = conn.cursor()
+    meta = result.get("meta") or {}
+    payload = (result.get("ocr") or {}).get("payload") or {}
+    raw_text = (result.get("raw") or {}).get("text") or ""
+    if not raw_text.strip():
+        return {"status": "skipped_no_text"}
+    keys = (result.get("keys") or {}).get("keys") or extract_keys(payload.get("fields", []), raw_text)["keys"]
+    pr = result.get("processing") or {}
+    cur.execute(
+        """INSERT INTO dopams_app.chargesheet_ocr (media_id, source_sha256, charge_sheet_id, crime_id, cr_no, police_station, pages,
+             pages_ocr, status, keys, cctns_values_found, fields, raw_text, pipeline)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (meta.get("media_id") or result.get("job_id"), (result.get("source") or {}).get("sha256"), meta.get("charge_sheet_id"),
+         meta.get("crime_id"), V.fir_key(meta.get("cctns_fir_num")) or V.fir_key(keys.get("cr_no")),
+         meta.get("cctns_ps_name") or keys.get("police_station"), pr.get("pages"), pr.get("pages_ocr"), pr.get("status"),
+         json.dumps(keys), json.dumps((result.get("validation") or {}).get("cctns_values_found_in_text")),
+         json.dumps(payload.get("fields", [])), raw_text, pr.get("pipeline")))
+    inserted = cur.rowcount == 1
+    conn.commit()
+    return {"status": "stored" if inserted else "already_loaded"}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# photographs
+# ---------------------------------------------------------------------------------------------------------------------
+def tomcat_upload(upload_url: str, folder: str, filename: str, data: bytes, timeout: float = 60.0) -> Dict[str, Any]:
+    """POST multipart (folder, file) to the Tomcat file API, exactly as the backend's uploadToTomcatApi does."""
+    boundary = "----ocrbatch" + uuid.uuid4().hex
+    ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    body = b"".join([
+        f'--{boundary}\r\nContent-Disposition: form-data; name="folder"\r\n\r\n{folder}\r\n'.encode("utf-8"),
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: {ctype}\r\n\r\n'.encode("utf-8"),
+        data, f"\r\n--{boundary}--\r\n".encode("utf-8")])
+    req = urllib.request.Request(upload_url, data=body, method="POST",
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(body))})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:   # the API answers errors (e.g. "file already exists") with a JSON body
+        try:
+            return json.loads(exc.read().decode("utf-8") or "{}")
+        except ValueError:
+            return {"error": f"HTTP {exc.code}"}
+
+
+def store_image(conn, result: Dict[str, Any], result_dir: Path, settings, uploader=tomcat_upload) -> Dict[str, Any]:
+    """Store the report's photograph once; map it to the IR-54 row and to the person's profile."""
+    cur = conn.cursor()
+    meta = result.get("meta") or {}
+    media_id = meta.get("media_id") or result.get("job_id")
+    saved = (result.get("images") or {}).get("saved") or []
+    if not saved:
+        return {"status": "no_image"}
+    cur.execute(f'SELECT report_id, "IR_of_Accused", "District_Commissionerate", "Police_Station", "Cr_No", "Name_of_Accused", person_id, images '
+                f"FROM {IR_REPORTS} WHERE media_id = %s", (media_id,))
+    rep = cur.fetchone()
+    if not rep or not rep[5]:
+        conn.rollback()
+        return {"status": "skipped_no_ir54_row"}            # the report was not tied to an IR-54 row: no folder to put it in
+    report_id, ir_name, dist, ps, cr, name, person_id, images = rep
+    target = {"IR_of_Accused": ir_name, "District_Commissionerate": dist, "Police_Station": ps, "Cr_No": cr, "Name_of_Accused": name}
+    kc, kargs = _key_cond(target)
+    cur.execute(f'SELECT 1 FROM ir_db."Ir_54_uploaded_documents" WHERE {kc} AND nullif(btrim(photograph), \'\') IS NOT NULL LIMIT 1', kargs)
+    if cur.fetchone():
+        conn.rollback()
+        return {"status": "skipped_has_photo"}              # IR-54 already has a photograph: never replaced
+    img = saved[0]
+    src = result_dir / (result.get("images") or {}).get("dir", "images") / img["name"]
+    if not src.is_file():
+        return {"status": "failed", "detail": "image file missing"}
+    if not (settings.tomcat_upload_url):
+        return {"status": "failed", "detail": "TOMCAT_FILE_UPLOAD_URL is not set"}
+    folder_case = case_folder(target)
+    ext = Path(img["name"]).suffix.lower() or ".jpg"
+    filename = f"photograph-{folder_case}{ext}"
+    folder = f"uploads/IR_54_Documents/{folder_case}"
+    resp = uploader(settings.tomcat_upload_url, folder, filename, src.read_bytes())
+    if resp.get("error") or not resp.get("viewUrl"):
+        conn.rollback()
+        return {"status": "failed", "detail": str(resp.get("message") or resp.get("error") or "no viewUrl in reply")[:120]}
+    stored_name = resp.get("fileName") or filename
+    # IR-54 documents row: fill the photograph where it is empty, else add a row (same shape as the existing ones)
+    cur.execute(f'UPDATE ir_db."Ir_54_uploaded_documents" SET photograph = %s, file_path = coalesce(nullif(btrim(file_path), \'\'), %s) '
+                f"WHERE {kc} AND nullif(btrim(photograph), '') IS NULL", [stored_name, folder] + kargs)
+    if cur.rowcount == 0:
+        types = table_types(cur, "ir_db", "Ir_54_uploaded_documents")
+        _insert(cur, 'ir_db."Ir_54_uploaded_documents"', {**target, "photograph": stored_name, "file_path": folder, "created_by": ACTOR,
+                                                           "created_at": datetime.datetime.now()}, types)
+    profile_row = None
+    if person_id:                                           # the profile page lists dopams_uploads rows of entity 'person'
+        view = resp["viewUrl"]
+        cur.execute("SELECT id FROM dopams_app.dopams_uploads WHERE entity_type='person' AND entity_id=%s AND file_path=%s AND NOT is_deleted",
+                    (person_id, view))
+        if not cur.fetchone():
+            file_url = (settings.tomcat_api_url + view) if settings.tomcat_api_url and not view.startswith("http") else resp.get("downloadUrl")
+            cur.execute("INSERT INTO dopams_app.dopams_uploads (entity_type, entity_id, doc_kind, file_name, file_path, file_url, mime_type, size_bytes) "
+                        "VALUES ('person', %s, 'MEDIA', %s, %s, %s, %s, %s) RETURNING id::text",
+                        (person_id, stored_name, view, file_url, mimetypes.guess_type(stored_name)[0], src.stat().st_size))
+            profile_row = cur.fetchone()[0]
+    entry = {"sha256": img.get("sha256"), "file": stored_name, "folder": folder, "dopams_upload_id": profile_row}
+    cur.execute(f"UPDATE {IR_REPORTS} SET images = coalesce(images, '[]'::jsonb) || %s::jsonb WHERE report_id = %s", (json.dumps([entry]), report_id))
+    conn.commit()
+    return {"status": "stored", "folder": folder, "profile_row": bool(profile_row)}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# command line
+# ---------------------------------------------------------------------------------------------------------------------
+def apply_schema(conn, sql_path: Path) -> None:
+    cur = conn.cursor()
+    cur.execute(sql_path.read_text(encoding="utf-8"))
+    conn.commit()
+
+
+def run(settings, what: str, limit: Optional[int], insert_new: bool) -> int:
+    import collections
+    import glob
+
+    conn = connect_write(settings)
+    counts: Dict[str, collections.Counter] = {"ir": collections.Counter(), "cs": collections.Counter(), "images": collections.Counter()}
+    try:
+        if what in ("ir", "all", "images"):
+            paths = sorted(glob.glob(str(settings.output_dir / "ir" / "**" / "result.json"), recursive=True))[: limit or None]
+            for p in paths:
+                result = json.load(open(p, encoding="utf-8"))
+                try:
+                    if what in ("ir", "all"):
+                        counts["ir"][load_ir(conn, result, insert_new).get("action") or "already_loaded"] += 1
+                    if what in ("images", "all"):
+                        counts["images"][store_image(conn, result, Path(p).parent, settings)["status"]] += 1
+                except Exception as exc:  # noqa: BLE001 - one bad report must not stop the run
+                    conn.rollback()
+                    counts["ir" if what != "images" else "images"][f"error:{type(exc).__name__}"] += 1
+        if what in ("cs", "all"):
+            paths = sorted(glob.glob(str(settings.output_dir / "cs" / "**" / "result.json"), recursive=True))[: limit or None]
+            for p in paths:
+                result = json.load(open(p, encoding="utf-8"))
+                try:
+                    counts["cs"][load_chargesheet(conn, result)["status"]] += 1
+                except Exception as exc:  # noqa: BLE001
+                    conn.rollback()
+                    counts["cs"][f"error:{type(exc).__name__}"] += 1
+    finally:
+        conn.close()
+    print(json.dumps({k: dict(v) for k, v in counts.items() if v}, indent=2))
+    return 0
