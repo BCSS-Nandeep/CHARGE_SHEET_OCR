@@ -159,9 +159,14 @@ def _default_cs_python() -> str:
 
 
 def load_settings(overrides: Optional[Dict[str, str]] = None) -> BatchSettings:
-    # settings file: ocr_batch/.env.batch (git-ignored by ocr_batch/.gitignore), or <repo>/.env.batch; environment wins
-    env: Dict[str, str] = {**_read_env_file(ROOT / ".env.batch"), **_read_env_file(ROOT / "ocr_batch" / ".env.batch"),
-                           **os.environ, **(overrides or {})}
+    # settings: <repo>/.env, then .env.batch / ocr_batch/.env.batch; process environment wins
+    env: Dict[str, str] = {
+        **_read_env_file(ROOT / ".env"),
+        **_read_env_file(ROOT / ".env.batch"),
+        **_read_env_file(ROOT / "ocr_batch" / ".env.batch"),
+        **os.environ,
+        **(overrides or {}),
+    }
     cpus = os.cpu_count() or 4
     data_dir = Path(env.get("BATCH_DATA_DIR") or ROOT / "data" / "batch").resolve()
     base = (env.get("FILE_SERVER_BASE_URL") or DEFAULT_FILE_SERVER_BASE).strip().rstrip("/") + "/"
