@@ -1,16 +1,22 @@
 """Command line:  python -m ocr_batch <command>
 
-  manifest [--kind ir|cs|all] [--limit N]   queue the files listed in the DOPAMS database (read-only DB access)
-  add-local --kind ir|cs --dir PATH         queue PDF/DOCX files from a folder (to try the pipeline)
-  run [--ir-workers N] [--cs-workers N]     process both queues at the same time
-  doctor [--deep]                           check a new machine before the first run (read-only)
+Normal operation is three commands:  doctor --deep  ->  manifest  ->  run.  The originals are read from MinIO straight into
+memory (nothing is downloaded to disk); with BATCH_AUTO_PERSIST=yes and BATCH_ALLOW_DB_WRITES=yes the workers also load their
+own results into the database and store the IR photographs in MinIO. No separate ``apply`` step is needed.
+
+  doctor [--deep]                           check a new machine before the first run (read-only; --deep reads one file per type from MinIO)
+  manifest [--kind ir|cs|all] [--limit N]   queue the files that are not stored yet (read-only DB access)
+  run [--ir-workers N] [--cs-workers N]     process both queues at the same time (fetch -> OCR -> load -> photographs)
+  status                                    counts, speed and an estimate of the time left
+  report                                    outcome counts, per-stage counts, IR confidence levels, charge-sheet cross-check rate
+  retry-failed [--kind ir|cs] [--stage S] [--include-pending]
+                                            put failed jobs back; only the failed stage (and what depends on it) runs again.
+                                            S = fetch|ocr|ocr_persist|images_extract|images_upload|images_db
+  add-local --kind ir|cs --dir PATH         queue PDF/DOCX files from a folder (to try the pipeline; these are never written to a database)
   schema [--out FILE]                       the SQL for the IR-template tables (review file; applies nothing)
   plan [--limit N] [--out FILE]             DRY RUN: for every IR result, what would be filled / flagged / staged (read-only; writes nothing)
   apply-schema --yes                        apply ocr_batch/sql/ir54_template_schema.sql (needs BATCH_ALLOW_DB_WRITES=yes)
-  apply --what ir|cs|images|all [--insert-new] --yes   WRITE results into the database (needs BATCH_ALLOW_DB_WRITES=yes)
-  status                                    counts, speed and an estimate of the time left
-  report                                    outcome counts, IR confidence levels, charge-sheet cross-check rate
-  retry-failed [--kind ir|cs]               put failed jobs back in the queue
+  apply --what ir|cs|images|all [--insert-new] --yes   backfill / replay result.json files by hand (needs BATCH_ALLOW_DB_WRITES=yes)
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ import json
 import sys
 from pathlib import Path
 
-from ocr_batch import runner
+from ocr_batch import runner, stages
 from ocr_batch.config import load_settings
 from ocr_batch.jobs import JobStore
 
@@ -52,9 +58,13 @@ def main(argv=None) -> int:
     pl.add_argument("--limit", type=int, default=None)
     pl.add_argument("--out", default=None, help="plan file (JSON lines); default <data dir>/ir54_plan.jsonl")
     dr = sub.add_parser("doctor")
-    dr.add_argument("--deep", action="store_true", help="also download one IR and one charge sheet from the file server")
+    dr.add_argument("--deep", action="store_true", help="also read one IR and one charge sheet from MinIO (into memory) and check no file was written")
     rf = sub.add_parser("retry-failed")
     rf.add_argument("--kind", choices=["ir", "cs"], default=None)
+    rf.add_argument("--stage", choices=list(stages.STAGES), default=None,
+                    help="only jobs in which this stage failed; that stage (and the ones derived from it) runs again")
+    rf.add_argument("--include-pending", action="store_true",
+                    help="with --stage: also jobs whose OCR is done but that stage never ran (e.g. results made before BATCH_AUTO_PERSIST was on)")
     args = ap.parse_args(argv)
 
     settings = load_settings()
@@ -63,7 +73,7 @@ def main(argv=None) -> int:
         from ocr_batch import manifest
 
         kinds = ("ir", "cs") if args.kind == "all" else (args.kind,)
-        print(json.dumps({"added": manifest.build(settings, store, kinds, args.limit)}))
+        print(json.dumps({"added": manifest.build(settings, store, kinds, args.limit, log=lambda m: print(m, file=sys.stderr))}))
     elif args.cmd == "add-local":
         print(json.dumps({"added": runner.add_local(store, args.kind, Path(args.dir))}))
     elif args.cmd == "run":
@@ -110,7 +120,10 @@ def main(argv=None) -> int:
 
         return doctor.run(settings, deep=args.deep)
     elif args.cmd == "retry-failed":
-        print(json.dumps({"requeued": store.requeue_failed(args.kind)}))
+        if args.include_pending and not args.stage:
+            print("--include-pending needs --stage")
+            return 2
+        print(json.dumps({"requeued": store.requeue_failed(args.kind, args.stage, args.include_pending)}))
     return 0
 
 

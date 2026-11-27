@@ -5,6 +5,9 @@ Run from the repository root with the IR_OCR interpreter:  python -m ocr_batch.i
 Fast path (default): DOCX is read natively and mapped by the rule reader (``ocr_batch.ir_rules``), which feeds the existing
 validator; PDF goes through IR_OCR's own text-layer / OCR pipeline and the same rule reader. Set BATCH_IR_USE_VLM=1 to use
 the local model for the template mapping instead (slow on a CPU).
+
+The original is never a file here: the loop hands over ``ctx.doc`` (a memory buffer, see ``ocr_batch.memdoc``) and the OCR code
+reads it from there. The person photographs are cut out of the same buffer by their own stage (``extract_images_ir``).
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ def _prepare_env(settings, worker_id: str) -> None:
     os.environ["IR_STANDARD_ENABLED"] = "true" if settings.ir_use_vlm else "false"
     os.environ["LLM_ENABLED"] = "true" if settings.ir_use_vlm else os.environ.get("LLM_ENABLED", "false")
     os.environ.setdefault("PPSTRUCTURE_ENABLED", "false")  # the audit found PP-Structure never reaches the fields
+    os.environ["DOCLING_ENABLED"] = "false"  # its assist saves a one-page copy of the PDF to a temp file: nothing of the original goes to disk
     os.environ["UPLOAD_DIR"] = str(work / "uploads")
     os.environ["RETENTION_DAYS"] = "0"
     os.environ["STORE_PAGE_TEXT"] = "false"
@@ -42,8 +46,10 @@ def _get_extractor():
     global _extractor
     if _extractor is None:
         from app.services.extraction_service import ExtractionService  # heavy: loads the OCR engine once per process
+        from ocr_batch.memdoc import install_memory_support
 
         _extractor = ExtractionService(db=None)
+        install_memory_support()  # the PDF service now accepts the in-memory document (no OCR file is edited)
     return _extractor
 
 
@@ -62,7 +68,7 @@ def process_ir(ctx):
     pipeline = "ir_rules_docx"
 
     if settings.ir_use_vlm:
-        data = _get_extractor().process(ctx.path, progress=ctx.progress)
+        data = _get_extractor().process(ctx.doc, progress=ctx.progress)
         payload = data.model_dump(mode="json")
         standard = (payload.get("standard_ir")) or None
         pages = len(data.page_summaries)
@@ -79,12 +85,12 @@ def process_ir(ctx):
             from app.ir_standard.docx_markdown import docx_to_markdown
 
             ctx.progress("Reading the Word document")
-            markdown = docx_to_markdown(ctx.path)
+            markdown = docx_to_markdown(ctx.doc)  # a zip reader: it takes the memory buffer as it is
             raw_text = markdown
             standard = rule_map_markdown(markdown, "docx_native", ctx.progress)
         else:
             ex = _get_extractor()
-            data = ex.process(ctx.path, progress=ctx.progress)
+            data = ex.process(ctx.doc, progress=ctx.progress)
             payload = data.model_dump(mode="json")
             pages = len(data.page_summaries)
             ocr_status = data.extraction_status.value
@@ -102,17 +108,6 @@ def process_ir(ctx):
     check = validate.cross_check_ir(mapped["ocr_values"], ctx.meta)  # what the REPORT says, against CCTNS
     n_own, n_all = irmap.fields_filled(mapped)
 
-    images = {"total": 0, "unreadable": 0, "saved": []}
-    try:
-        from integrations.person_images.extractor import save_person_images
-
-        data_bytes = ctx.path.read_bytes()
-        images = save_person_images(f"report.{ctx.file_kind}", data_bytes, ctx.out_dir / "images", base_name="person")
-    except FileExistsError:
-        warnings.append("images already extracted for this job")
-    except Exception as exc:  # noqa: BLE001 - photos are optional; never fail the report for them
-        warnings.append(f"image extraction failed: {type(exc).__name__}")
-
     flag_codes = sorted({f["code"] for f in standard.get("review_flags", [])})
     result = {
         "meta": ctx.meta,
@@ -124,12 +119,52 @@ def process_ir(ctx):
         "ir54": mapped,
         "validation": {**check, "format_rejected": mapped["rejected"], "review_flags": flag_codes,
                        "columns_from_report": n_own, "columns_possible": n_all},
-        "images": {"total_found": images.get("total", 0), "unreadable": images.get("unreadable", 0),
-                   "saved": images.get("saved", []), "dir": "images"},
+        # filled in by the images_extract stage (extract_images_ir), which runs on the same in-memory original
+        "images": {"total_found": 0, "unreadable": 0, "saved": [], "dir": "images"},
     }
     summary = {"status": ocr_status, "confidence": check["confidence"], "columns_filled": n_own,
-               "images": len(images.get("saved", [])), "flags": len(standard.get("review_flags", []))}
+               "images": 0, "flags": len(standard.get("review_flags", []))}
     return Outcome("done", result, pages=pages, summary=summary)
+
+
+def _image_order(name: str):
+    import re
+
+    m = re.search(r" image \((\d+)\)\.", name)
+    return (int(m.group(1)) if m else 1, name)
+
+
+def _adopt_existing_images(images_dir: Path) -> dict:
+    """Photographs a previous attempt of THIS job already saved (it stopped before recording that): list them as they are."""
+    import hashlib
+
+    from integrations.person_images.extractor import DOCX_EXTS
+
+    saved = []
+    for p in sorted((p for p in images_dir.iterdir() if p.suffix.lower() in DOCX_EXTS), key=lambda p: _image_order(p.name)):
+        blob = p.read_bytes()
+        saved.append({"name": p.name, "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()})
+    return {"total": len(saved), "unreadable": 0, "saved": saved}
+
+
+def extract_images_ir(ctx, result):
+    """Stage ``images_extract``: cut the person photographs (faces only) out of the in-memory original into ``<result>/images/``.
+    Updates ``result["images"]``; the loop writes ``result.json`` again."""
+    from ocr_batch.stages import DONE, FAILED, StepResult
+
+    images_dir = ctx.out_dir / "images"
+    try:
+        from integrations.person_images.extractor import save_person_images
+
+        try:
+            images = save_person_images(f"report.{ctx.file_kind}", ctx.data, images_dir, base_name="person")
+        except FileExistsError:  # a previous attempt of this job got as far as saving them
+            images = _adopt_existing_images(images_dir)
+    except Exception as exc:  # noqa: BLE001
+        return StepResult(FAILED, f"image extraction failed: {type(exc).__name__}", retryable=True)
+    result["images"] = {"total_found": images.get("total", 0), "unreadable": images.get("unreadable", 0),
+                        "saved": images.get("saved", []), "dir": "images"}
+    return StepResult(DONE, data={"images": len(images.get("saved", []))})
 
 
 def _page_text(extractor) -> str:
@@ -147,7 +182,7 @@ def main(argv=None) -> int:
     _prepare_env(settings, args.id)
     from ocr_batch.common import run_worker
 
-    run_worker("ir", args.id, process_ir, settings, once=not args.wait, limit=args.limit)
+    run_worker("ir", args.id, process_ir, settings, once=not args.wait, limit=args.limit, extract_images_fn=extract_images_ir)
     return 0
 
 

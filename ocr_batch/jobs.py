@@ -2,6 +2,11 @@
 
 One row per file. A worker claims a row atomically, heartbeats while it works, and finishes it. A row whose worker died
 is put back by ``requeue_stale``. Nothing here holds document text: results go to files under the output folder.
+
+Each row also carries one status per stage (``ocr_batch.stages``): ``fetch_status``, ``ocr_status``, ``ocr_persist_status`` and,
+for interrogation reports, ``images_extract_status``, ``images_upload_status``, ``images_db_status``. The job's ``status`` is the
+roll-up. A row claimed again resumes at the first stage that is not settled, so a retry never repeats finished work.
+Databases made before the stage columns existed are upgraded in place when the store is opened.
 """
 
 from __future__ import annotations
@@ -12,6 +17,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
+
+from ocr_batch import stages as S
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -35,11 +42,23 @@ CREATE TABLE IF NOT EXISTS jobs (
   heartbeat_at  REAL,
   started_at    REAL,
   finished_at   REAL,
-  created_at    REAL NOT NULL DEFAULT (strftime('%s','now'))
+  created_at    REAL NOT NULL DEFAULT (strftime('%s','now')),
+  fetch_status          TEXT,              -- per stage: NULL/pending | done | failed | skipped   (see ocr_batch.stages)
+  ocr_status            TEXT,
+  ocr_persist_status    TEXT,
+  images_extract_status TEXT,              -- interrogation reports only
+  images_upload_status  TEXT,
+  images_db_status      TEXT,
+  stage_errors_json     TEXT,              -- {"stage": "short reason"} of the stages that failed (no document text)
+  persist_json          TEXT               -- what loading into the database did (action, counts; no personal data)
 );
 CREATE INDEX IF NOT EXISTS jobs_pick ON jobs(kind, status, priority DESC, created_at);
 CREATE INDEX IF NOT EXISTS jobs_sha ON jobs(sha256);
 """
+
+# columns added after the first version of the queue (an existing jobs.db gets them with ALTER TABLE)
+_STAGE_COLUMNS = {**{S.column(s): "TEXT" for s in S.STAGES}, "stage_errors_json": "TEXT", "persist_json": "TEXT"}
+_FINISH_FIELDS = {"sha256", "size_bytes", "detected_kind", "pages", "seconds", "summary_json", "result_path", "error", "persist_json"}
 
 
 class JobStore:
@@ -48,6 +67,25 @@ class JobStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as c:
             c.executescript(SCHEMA)
+            self._migrate(c)
+
+    @staticmethod
+    def _migrate(c: sqlite3.Connection) -> None:
+        """Add the stage columns to a queue made before they existed, and give its finished jobs the stage states they imply."""
+        c.execute("BEGIN IMMEDIATE")  # one process upgrades; the others wait, then find nothing to do
+        try:
+            have = {r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
+            missing = [col for col in _STAGE_COLUMNS if col not in have]
+            for col in missing:
+                c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {_STAGE_COLUMNS[col]}")
+            if missing:
+                c.execute("UPDATE jobs SET fetch_status='done', ocr_status='done' WHERE status='done'")
+                c.execute("UPDATE jobs SET images_extract_status='done' WHERE status='done' AND kind='ir'")  # extracted inside the OCR step then
+                c.execute("UPDATE jobs SET fetch_status='done', ocr_status='skipped' WHERE status IN ('duplicate','unsupported')")
+            c.execute("COMMIT")
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -105,8 +143,7 @@ class JobStore:
             c.execute("UPDATE jobs SET heartbeat_at=? WHERE job_id=?", (time.time(), job_id))
 
     def finish(self, job_id: str, status: str, **fields: Any) -> None:
-        allowed = {"sha256", "size_bytes", "detected_kind", "pages", "seconds", "summary_json", "result_path", "error"}
-        cols = {k: v for k, v in fields.items() if k in allowed}
+        cols = {k: v for k, v in fields.items() if k in _FINISH_FIELDS}
         sets = ", ".join(f"{k}=?" for k in cols)
         args = list(cols.values())
         with self._conn() as c:
@@ -114,6 +151,40 @@ class JobStore:
                 f"UPDATE jobs SET status=?, finished_at=?, heartbeat_at=?{', ' + sets if sets else ''} WHERE job_id=?",
                 [status, time.time(), time.time(), *args, job_id],
             )
+
+    def update_fields(self, job_id: str, **fields: Any) -> None:
+        """Record facts about the file / result while the job is still running (the status is not touched)."""
+        cols = {k: v for k, v in fields.items() if k in _FINISH_FIELDS}
+        if not cols:
+            return
+        with self._conn() as c:
+            c.execute(f"UPDATE jobs SET {', '.join(f'{k}=?' for k in cols)}, heartbeat_at=? WHERE job_id=?",
+                      [*cols.values(), time.time(), job_id])
+
+    def set_stage(self, job_id: str, stage: str, status: str, error: Optional[str] = None) -> None:
+        """Record the outcome of ONE stage. ``error`` (a short reason, never document text) is kept per stage; a settled stage
+        clears its own error."""
+        col = S.column(stage)
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT stage_errors_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            errors: Dict[str, str] = {}
+            if row and row["stage_errors_json"]:
+                try:
+                    errors = json.loads(row["stage_errors_json"])
+                except ValueError:
+                    errors = {}
+            if error and status == S.FAILED:
+                errors[stage] = error[:300]
+            else:
+                errors.pop(stage, None)
+            c.execute(f"UPDATE jobs SET {col}=?, stage_errors_json=?, heartbeat_at=? WHERE job_id=?",
+                      (status, json.dumps(errors) if errors else None, time.time(), job_id))
+            c.execute("COMMIT")
+
+    def get(self, job_id: str) -> Optional[sqlite3.Row]:
+        with self._conn() as c:
+            return c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
 
     def retry_or_fail(self, job_id: str, error: str, retryable: bool, max_attempts: int) -> str:
         with self._conn() as c:
@@ -161,14 +232,52 @@ class JobStore:
                 "WHERE status='pending' AND attempts>=?", (max_attempts,))
             return cur.rowcount
 
-    def requeue_failed(self, kind: Optional[str] = None) -> int:
+    def requeue_failed(self, kind: Optional[str] = None, stage: Optional[str] = None, include_pending: bool = False) -> int:
+        """Put failed jobs back in the queue. A job resumes at its first unsettled stage, so finished stages are never repeated.
+
+        * no ``stage``: every failed job; its failed stages become pending, its finished stages stay finished.
+        * ``stage``: only the jobs in which THAT stage failed; that stage and the ones derived from it start again. ``ocr`` (or
+          ``fetch``) starts the whole file again.
+        * ``include_pending``: also the jobs whose OCR is done but that stage never ran (results made before
+          ``BATCH_AUTO_PERSIST`` was switched on, a photograph upload that was not configured yet).
+        """
         with self._conn() as c:
-            q = "UPDATE jobs SET status='pending', attempts=0, error=NULL WHERE status='failed'"
-            args: list = []
+            c.execute("BEGIN IMMEDIATE")
+            where, args = [], []
             if kind:
-                q += " AND kind=?"
+                where.append("kind=?")
                 args.append(kind)
-            return c.execute(q, args).rowcount
+            if stage is None:
+                where.append("status='failed'")
+                reset = [s for s in S.STAGES]
+                reset_sql = ", ".join(f"{S.column(s)}=CASE WHEN {S.column(s)}='failed' THEN NULL ELSE {S.column(s)} END" for s in reset)
+            else:
+                col = S.column(stage)  # validates the name
+                if stage in S.IR_ONLY:
+                    where.append("kind='ir'")
+                if include_pending:
+                    where.append(f"((status='failed' AND {col}='failed') OR (status IN ('done','failed') AND ocr_status='done' "
+                                 f"AND COALESCE({col},'pending')='pending'))")
+                else:
+                    where.append(f"status='failed' AND {col}='failed'")
+                redo = S.STAGES if stage in ("fetch", "ocr") else (stage, *S.DOWNSTREAM[stage])  # OCR needs the original again
+                reset_sql = ", ".join(f"{S.column(s)}=NULL" for s in redo)
+            cur = c.execute(f"UPDATE jobs SET status='pending', attempts=0, error=NULL, stage_errors_json=NULL, {reset_sql} "
+                            f"WHERE {' AND '.join(where)}", args)
+            c.execute("COMMIT")
+            return cur.rowcount
+
+    def stage_stats(self) -> Dict[str, Dict[str, Dict[str, int]]]:
+        """{kind: {stage: {status: count}}} over the jobs that reached the stage (pending = not run yet, for jobs still in the queue)."""
+        out: Dict[str, Dict[str, Dict[str, int]]] = {}
+        with self._conn() as c:
+            for kind in ("ir", "cs"):
+                for stage in S.applicable(kind):
+                    col = S.column(stage)
+                    for r in c.execute(f"SELECT COALESCE({col},'pending') st, COUNT(*) n FROM jobs WHERE kind=? "
+                                       f"AND status NOT IN ('duplicate','unsupported') GROUP BY 1", (kind,)):
+                        out.setdefault(kind, {}).setdefault(stage, {})[r["st"]] = r["n"]
+        return out
 
     def running_workers(self) -> List[sqlite3.Row]:
         with self._conn() as c:

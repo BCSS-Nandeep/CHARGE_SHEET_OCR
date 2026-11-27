@@ -1,8 +1,11 @@
 """The loader: writes OCR results into the IR-54 tables, the profile photo store and the charge-sheet OCR table.
 
-DISABLED UNLESS YOU SWITCH IT ON. Nothing in this package calls it by itself. It runs only through
-``python -m ocr_batch apply ... --yes`` AND with the environment variable ``BATCH_ALLOW_DB_WRITES=yes``, and it refuses any
-database but ``dopams_cctns_v2``. ``python -m ocr_batch plan`` shows what it would do without writing anything.
+DISABLED UNLESS YOU SWITCH IT ON. It runs in two ways, both behind ``BATCH_ALLOW_DB_WRITES=yes``, and it refuses any database but
+``dopams_cctns_v2``:
+* automatically, inside the workers (``ocr_batch.persist``), only while ``BATCH_AUTO_PERSIST=yes`` as well;
+* by hand, for a backfill or a replay: ``python -m ocr_batch apply ... --yes``.
+``python -m ocr_batch plan`` shows what it would do without writing anything. The functions here are the single place where the
+business rules live; the automatic pipeline calls them unchanged.
 
 What it does, per IR result (one transaction each; a failure rolls that one report back and the run continues):
 * the same file (media id or SHA-256) is never loaded twice;
@@ -14,9 +17,11 @@ What it does, per IR result (one transaction each; a failure rolls that one repo
 * child rows (family, associates, previous cases, drugs, ...) are added only when that IR has none of that kind yet;
 * the report itself (provenance, confidence, the full template JSON) goes to ``Ir_54_OcrReports``.
 Charge sheets: one insert-only row per file in ``dopams_app.chargesheet_ocr``.
-Photographs: uploaded once through the Tomcat file API as ``photograph-<case>.<ext>`` in ``uploads/IR_54_Documents/<case>`` (the
-IR-54 documents pattern) and recorded in ``Ir_54_uploaded_documents`` (only if the IR has no photograph yet) and in
-``dopams_app.dopams_uploads`` (entity ``person``) which the profile page already shows.
+Photographs: uploaded once as ``photograph-<case>.<ext>`` in ``uploads/IR_54_Documents/<case>`` (the IR-54 documents pattern) -
+to MinIO with PutObject + a HEAD that confirms it when the upload key is configured, else through the legacy Tomcat file API -
+and recorded in ``Ir_54_uploaded_documents`` (only if the IR has no photograph yet) and in ``dopams_app.dopams_uploads``
+(entity ``person``) which the profile page already shows. Upload and database record are separate steps (``plan_image``,
+``upload_image``, ``record_image``) so the pipeline can track and retry them one by one; ``store_image`` runs all three.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ocr_batch import plan as P
 from ocr_batch import validate as V
@@ -46,13 +51,20 @@ class WritesNotAllowed(RuntimeError):
     pass
 
 
+def writes_allowed(settings=None) -> bool:
+    """The kill switch: ``BATCH_ALLOW_DB_WRITES=yes`` in the process environment or in ``.env.batch``."""
+    if os.environ.get(ALLOW_ENV, "").strip().lower() == "yes":
+        return True
+    return bool(getattr(settings, "allow_db_writes", False))
+
+
 def connect_write(settings):
     """A write connection, only when every guard is satisfied."""
     import psycopg2
 
     from ocr_batch.manifest import APP_DATABASE
 
-    if os.environ.get(ALLOW_ENV, "").strip().lower() != "yes":
+    if not writes_allowed(settings):
         raise WritesNotAllowed(f"database writes are off: set {ALLOW_ENV}=yes (and pass --yes) to allow them")
     if settings.pg_database != APP_DATABASE and not os.environ.get("BATCH_ALLOW_OTHER_DB"):
         raise WritesNotAllowed(f"refusing to write to '{settings.pg_database}': this layer works on '{APP_DATABASE}' only")
@@ -266,8 +278,45 @@ def tomcat_upload(upload_url: str, folder: str, filename: str, data: bytes, time
             return {"error": f"HTTP {exc.code}"}
 
 
-def store_image(conn, result: Dict[str, Any], result_dir: Path, settings, uploader=tomcat_upload) -> Dict[str, Any]:
-    """Store the report's photograph once; map it to the IR-54 row and to the person's profile."""
+def minio_uploader(store) -> Callable[..., Dict[str, Any]]:
+    """An uploader with the same call shape as ``tomcat_upload`` (the first argument, the Tomcat URL, is ignored) that
+    stores the photograph in MinIO: PutObject, then HEAD to confirm; an identical object already there counts as stored.
+
+    ``viewUrl`` is the object key (relative, as ``media_unified.resolved_relative_path`` is for every other file) and
+    ``fileUrl`` the URL the backend builds from it (``FILE_SERVER_BASE_URL`` + key)."""
+    from ocr_batch.fileserver import FileServerError
+
+    def upload(_url: str, folder: str, filename: str, data: bytes, timeout: float = 60.0) -> Dict[str, Any]:
+        key = f"{folder}/{filename}"
+        try:
+            done = store.put_bytes(key, data, mimetypes.guess_type(filename)[0] or "application/octet-stream")
+        except FileServerError as exc:
+            return {"error": exc.code or "upload_failed", "message": str(exc), "retryable": exc.retryable}
+        url = store.object_url(key)
+        return {"fileName": filename, "viewUrl": key, "downloadUrl": url, "fileUrl": url, "store": "minio",
+                "already_present": done.get("already_present", False), "etag": done.get("etag"), "size": done.get("size")}
+
+    return upload
+
+
+def resolve_uploader(settings, uploader=None):
+    """(callable, label) for the photograph upload: the caller's own, else MinIO when its upload key is set, else the legacy
+    Tomcat file API when its URL is set, else (None, '')."""
+    if uploader is not None:
+        return uploader, "custom"
+    if settings.configured_for_uploads:
+        from ocr_batch import fileserver
+
+        return minio_uploader(fileserver.open_store(settings, True)), "minio"
+    if settings.tomcat_upload_url:
+        return tomcat_upload, "tomcat"
+    return None, ""
+
+
+def plan_image(conn, result: Dict[str, Any], result_dir: Path) -> Dict[str, Any]:
+    """Read-only first step: is there a photograph to store, does the report belong to an IR-54 row, has that IR no photograph yet,
+    and where would the file go. ``status`` is ``ready`` or one of ``no_image`` / ``skipped_no_ir54_row`` / ``skipped_has_photo`` /
+    ``failed``. The transaction is closed before returning (nothing is held open while the file uploads)."""
     cur = conn.cursor()
     meta = result.get("meta") or {}
     media_id = meta.get("media_id") or result.get("job_id")
@@ -287,20 +336,49 @@ def store_image(conn, result: Dict[str, Any], result_dir: Path, settings, upload
     if cur.fetchone():
         conn.rollback()
         return {"status": "skipped_has_photo"}              # IR-54 already has a photograph: never replaced
+    conn.rollback()
     img = saved[0]
     src = result_dir / (result.get("images") or {}).get("dir", "images") / img["name"]
     if not src.is_file():
-        return {"status": "failed", "detail": "image file missing"}
-    if not (settings.tomcat_upload_url):
-        return {"status": "failed", "detail": "TOMCAT_FILE_UPLOAD_URL is not set"}
+        return {"status": "failed", "detail": "image file missing", "retryable": False}
     folder_case = case_folder(target)
     ext = Path(img["name"]).suffix.lower() or ".jpg"
-    filename = f"photograph-{folder_case}{ext}"
-    folder = f"uploads/IR_54_Documents/{folder_case}"
-    resp = uploader(settings.tomcat_upload_url, folder, filename, src.read_bytes())
+    return {"status": "ready", "report_id": report_id, "person_id": person_id, "target": target, "img": img, "src": src,
+            "filename": f"photograph-{folder_case}{ext}", "folder": f"uploads/IR_54_Documents/{folder_case}"}
+
+
+def upload_image(plan: Dict[str, Any], settings, uploader=None) -> Dict[str, Any]:
+    """Second step: put the file where the IR-54 screens expect it. Returns the uploader's reply (``viewUrl`` ...), or
+    ``{"error", "message", "retryable"}``. Touches no database."""
+    up, _label = resolve_uploader(settings, uploader)
+    if up is None:
+        return {"error": "no_target", "message": "no photograph upload target: set MINIO_UPLOAD_ACCESS_KEY / MINIO_UPLOAD_SECRET_KEY "
+                "(or the legacy TOMCAT_FILE_UPLOAD_URL)", "retryable": False}
+    try:
+        data = plan["src"].read_bytes()
+    except OSError:
+        return {"error": "no_file", "message": "image file missing", "retryable": False}
+    try:
+        resp = up(settings.tomcat_upload_url, plan["folder"], plan["filename"], data)
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:  # the legacy Tomcat API raises instead of answering
+        return {"error": "network", "message": f"upload failed: {type(exc).__name__}", "retryable": True}
     if resp.get("error") or not resp.get("viewUrl"):
+        return {"error": resp.get("error") or "no_view_url", "retryable": bool(resp.get("retryable", False)),
+                "message": str(resp.get("message") or resp.get("error") or "no viewUrl in reply")[:160]}
+    return resp
+
+
+def record_image(conn, result: Dict[str, Any], plan: Dict[str, Any], resp: Dict[str, Any], settings) -> Dict[str, Any]:
+    """Third step, one transaction: map the stored photograph to the IR-54 row and to the person's profile. The 'no photograph yet'
+    condition is checked again here, so a photograph that appeared while this one was uploading is never replaced."""
+    cur = conn.cursor()
+    target, person_id, report_id, img, src = plan["target"], plan["person_id"], plan["report_id"], plan["img"], plan["src"]
+    folder, filename = plan["folder"], plan["filename"]
+    kc, kargs = _key_cond(target)
+    cur.execute(f'SELECT 1 FROM ir_db."Ir_54_uploaded_documents" WHERE {kc} AND nullif(btrim(photograph), \'\') IS NOT NULL LIMIT 1', kargs)
+    if cur.fetchone():
         conn.rollback()
-        return {"status": "failed", "detail": str(resp.get("message") or resp.get("error") or "no viewUrl in reply")[:120]}
+        return {"status": "skipped_has_photo"}
     stored_name = resp.get("fileName") or filename
     # IR-54 documents row: fill the photograph where it is empty, else add a row (same shape as the existing ones)
     cur.execute(f'UPDATE ir_db."Ir_54_uploaded_documents" SET photograph = %s, file_path = coalesce(nullif(btrim(file_path), \'\'), %s) '
@@ -315,15 +393,29 @@ def store_image(conn, result: Dict[str, Any], result_dir: Path, settings, upload
         cur.execute("SELECT id FROM dopams_app.dopams_uploads WHERE entity_type='person' AND entity_id=%s AND file_path=%s AND NOT is_deleted",
                     (person_id, view))
         if not cur.fetchone():
-            file_url = (settings.tomcat_api_url + view) if settings.tomcat_api_url and not view.startswith("http") else resp.get("downloadUrl")
+            file_url = resp.get("fileUrl") or ((settings.tomcat_api_url + view) if settings.tomcat_api_url and not view.startswith("http")
+                                               else resp.get("downloadUrl"))
             cur.execute("INSERT INTO dopams_app.dopams_uploads (entity_type, entity_id, doc_kind, file_name, file_path, file_url, mime_type, size_bytes) "
                         "VALUES ('person', %s, 'MEDIA', %s, %s, %s, %s, %s) RETURNING id::text",
                         (person_id, stored_name, view, file_url, mimetypes.guess_type(stored_name)[0], src.stat().st_size))
             profile_row = cur.fetchone()[0]
     entry = {"sha256": img.get("sha256"), "file": stored_name, "folder": folder, "dopams_upload_id": profile_row}
+    if resp.get("store"):
+        entry["store"] = resp["store"]
     cur.execute(f"UPDATE {IR_REPORTS} SET images = coalesce(images, '[]'::jsonb) || %s::jsonb WHERE report_id = %s", (json.dumps([entry]), report_id))
     conn.commit()
     return {"status": "stored", "folder": folder, "profile_row": bool(profile_row)}
+
+
+def store_image(conn, result: Dict[str, Any], result_dir: Path, settings, uploader=None) -> Dict[str, Any]:
+    """Store the report's photograph once; map it to the IR-54 row and to the person's profile (plan -> upload -> record)."""
+    plan = plan_image(conn, result, result_dir)
+    if plan["status"] != "ready":
+        return {k: v for k, v in plan.items() if k in ("status", "detail")}
+    resp = upload_image(plan, settings, uploader)
+    if resp.get("error"):
+        return {"status": "failed", "detail": resp["message"][:120]}
+    return record_image(conn, result, plan, resp, settings)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

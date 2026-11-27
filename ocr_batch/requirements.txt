@@ -1,6 +1,9 @@
 # What the batch layer itself needs beyond the two OCR services (their own requirements are unchanged).
-# The runner, workers, job queue and file-server access use the standard library only; the manifest reads the database with:
+# The runner, workers and job queue use the standard library only; the manifest and the loader read / write the database with:
 psycopg2-binary>=2.9
+# MinIO (S3) client: GetObject of the originals into memory, PutObject of the IR photographs under uploads/.
+# Same family as the ETL's pin (boto3==1.34.x). Without it only the read side works (a built-in fallback client) and photographs cannot be uploaded to MinIO.
+boto3>=1.34,<2
 
 # Both worker types run happily in ONE environment: the CHARGE_SHEET_OCR environment (PaddleOCR + the IR code's imports).
 # Install it first, from vendor/charge_sheet_ocr/requirements.txt plus paddlepaddle and paddleocr, then:

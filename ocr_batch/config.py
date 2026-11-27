@@ -7,11 +7,15 @@ from __future__ import annotations
 
 import os
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
+
+DEFAULT_FILE_SERVER_BASE = "http://192.168.103.106:9000/files/"
+DEFAULT_BUCKET = "files"
 
 
 def _read_env_file(path: Path) -> Dict[str, str]:
@@ -40,6 +44,24 @@ def _truthy(env: Dict[str, str], key: str, default: bool) -> bool:
     if v is None or v == "":
         return default
     return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _float(env: Dict[str, str], key: str, default: float) -> float:
+    try:
+        return float(env.get(key) or default)
+    except ValueError:
+        return default
+
+
+def parse_file_server_base(base: str) -> Tuple[str, str, str]:
+    """``http://host:9000/files/`` -> (``http://host:9000``, ``files``, ``''``): endpoint, bucket and the key prefix (what
+    the base URL carries below the bucket, normally nothing). The backend builds URLs as ``base + relative_path``."""
+    parts = urllib.parse.urlsplit(base.strip())
+    endpoint = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else ""
+    segments = [s for s in parts.path.split("/") if s]
+    bucket = segments[0] if segments else ""
+    prefix = "/".join(segments[1:])
+    return endpoint, bucket, (prefix + "/" if prefix else "")
 
 
 @dataclass(frozen=True)
@@ -76,6 +98,18 @@ class BatchSettings:
     max_attempts: int
     stale_after_seconds: int
     job_timeout_seconds: int
+    # --- MinIO (the S3-compatible object store that holds the originals) ---------------------------------------------
+    minio_endpoint: str = ""        # http://host:9000   (MINIO_ENDPOINT_URL, else taken from FILE_SERVER_BASE_URL)
+    minio_bucket: str = DEFAULT_BUCKET   # MINIO_BUCKET, else the first path segment of FILE_SERVER_BASE_URL
+    minio_key_prefix: str = ""      # anything FILE_SERVER_BASE_URL carries below the bucket (normally empty)
+    minio_upload_access_key: str = ""    # write key for photographs: PutObject/GetObject on uploads/* only
+    minio_upload_secret_key: str = ""
+    file_client: str = "auto"       # 'auto' (boto3 when installed) | 'boto3' | 'urllib' (read-only fallback)
+    file_server_timeout: float = 60.0
+    file_server_retries: int = 3
+    # --- automation --------------------------------------------------------------------------------------------------
+    auto_persist: bool = False      # BATCH_AUTO_PERSIST: workers load their own results (also needs allow_db_writes)
+    allow_db_writes: bool = False   # BATCH_ALLOW_DB_WRITES=yes in .env.batch (the process environment counts too)
 
     @property
     def jobs_db(self) -> Path:
@@ -91,7 +125,25 @@ class BatchSettings:
 
     @property
     def configured_for_files(self) -> bool:
+        """The READ key for GetObject on the originals."""
         return bool(self.file_server_access_key and self.file_server_secret_key)
+
+    @property
+    def configured_for_uploads(self) -> bool:
+        """The separate key that may PutObject photographs under ``uploads/``."""
+        return bool(self.minio_upload_access_key and self.minio_upload_secret_key)
+
+    @property
+    def auto_persist_enabled(self) -> bool:
+        """Workers write to the database only when BOTH switches are on (the second is the kill switch)."""
+        return bool(self.auto_persist and self.allow_db_writes)
+
+    @property
+    def image_upload_target(self) -> str:
+        """Where extracted photographs are stored: 'minio' (preferred), 'tomcat' (legacy fallback) or '' (nowhere yet)."""
+        if self.configured_for_uploads:
+            return "minio"
+        return "tomcat" if self.tomcat_upload_url else ""
 
 
 def _default_cs_python() -> str:
@@ -112,6 +164,14 @@ def load_settings(overrides: Optional[Dict[str, str]] = None) -> BatchSettings:
                            **os.environ, **(overrides or {})}
     cpus = os.cpu_count() or 4
     data_dir = Path(env.get("BATCH_DATA_DIR") or ROOT / "data" / "batch").resolve()
+    base = (env.get("FILE_SERVER_BASE_URL") or DEFAULT_FILE_SERVER_BASE).strip().rstrip("/") + "/"
+    base_endpoint, base_bucket, base_prefix = parse_file_server_base(base)
+    # READ key: the one the DOPAMS backend uses (FILE_SERVER_*). The ETL's MINIO_* key can write to the whole bucket, so it is
+    # used for reading only when you state that this particular key is read-only.
+    read_key, read_secret = env.get("FILE_SERVER_ACCESS_KEY") or "", env.get("FILE_SERVER_SECRET_KEY") or ""
+    if not (read_key and read_secret) and _truthy(env, "MINIO_KEY_IS_READ_ONLY", False):
+        read_key, read_secret = env.get("MINIO_ACCESS_KEY") or "", env.get("MINIO_SECRET_KEY") or ""
+    client = (env.get("FILE_SERVER_CLIENT") or "auto").strip().lower()
     return BatchSettings(
         data_dir=data_dir,
         output_dir=Path(env.get("BATCH_OUTPUT_DIR") or ROOT / "output" / "batch").resolve(),
@@ -124,11 +184,21 @@ def load_settings(overrides: Optional[Dict[str, str]] = None) -> BatchSettings:
         write_pg_password=env.get("BATCH_WRITE_PG_PASSWORD") or env.get("BATCH_PG_PASSWORD") or env.get("UNIFIED_PG_PASSWORD") or "",
         tomcat_upload_url=(env.get("TOMCAT_FILE_UPLOAD_URL") or "").strip(),
         tomcat_api_url=(env.get("TOMCAT_FILE_API_URL") or "").strip().rstrip("/"),
-        file_server_base=(env.get("FILE_SERVER_BASE_URL") or "http://192.168.103.106:9000/files/").rstrip("/") + "/",
-        file_server_access_key=env.get("FILE_SERVER_ACCESS_KEY") or "",
-        file_server_secret_key=env.get("FILE_SERVER_SECRET_KEY") or "",
-        file_server_region=env.get("FILE_SERVER_REGION") or "us-east-1",
+        file_server_base=base,
+        file_server_access_key=read_key,
+        file_server_secret_key=read_secret,
+        file_server_region=env.get("FILE_SERVER_REGION") or env.get("MINIO_REGION") or "us-east-1",
         max_file_mb=_int(env, "BATCH_MAX_FILE_MB", 60),
+        minio_endpoint=(env.get("MINIO_ENDPOINT_URL") or base_endpoint).strip().rstrip("/"),
+        minio_bucket=(env.get("MINIO_BUCKET") or base_bucket or DEFAULT_BUCKET).strip(),
+        minio_key_prefix=base_prefix,
+        minio_upload_access_key=env.get("MINIO_UPLOAD_ACCESS_KEY") or "",
+        minio_upload_secret_key=env.get("MINIO_UPLOAD_SECRET_KEY") or "",
+        file_client=client if client in ("auto", "boto3", "urllib") else "auto",
+        file_server_timeout=_float(env, "FILE_SERVER_TIMEOUT_SECONDS", 60.0),
+        file_server_retries=max(1, _int(env, "FILE_SERVER_RETRIES", 3)),
+        auto_persist=_truthy(env, "BATCH_AUTO_PERSIST", False),
+        allow_db_writes=(env.get("BATCH_ALLOW_DB_WRITES") or "").strip().lower() == "yes",
         # measured on an i7-14700 (20 cores): scanned pages ~13 s/page overall with 4 OCR workers, ~17.8 with 8 (memory bound)
         ir_workers=_int(env, "BATCH_IR_WORKERS", 2),
         cs_workers=_int(env, "BATCH_CS_WORKERS", 4),

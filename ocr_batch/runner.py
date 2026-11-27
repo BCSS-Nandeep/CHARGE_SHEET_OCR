@@ -131,6 +131,13 @@ def status_line(store: JobStore) -> str:
         s = st.get(kind, {})
         if s:
             parts.append(f"{kind}: " + " ".join(f"{k}={v}" for k, v in sorted(s.items())))
+    failed: Dict[str, int] = {}  # which STAGE the failures are in tells what to fix (key, database, upload key ...)
+    for stage_counts in store.stage_stats().values():
+        for stage, counts in stage_counts.items():
+            if counts.get("failed"):
+                failed[stage] = failed.get(stage, 0) + counts["failed"]
+    if failed:
+        parts.append("failed stages: " + " ".join(f"{k}={v}" for k, v in sorted(failed.items())))
     rate = recent_rate(store)
     eta = ""
     pend = sum(st.get(k, {}).get("pending", 0) + st.get(k, {}).get("running", 0) for k in st)
@@ -170,4 +177,18 @@ def report(store: JobStore) -> Dict[str, object]:
                     cs_all += 1 if all(found.values()) else 0
     out["ir_confidence"] = conf
     out["cs_cctns_values_all_found"] = {"files_with_values_to_check": cs_n, "all_found": cs_all}
+    out["stages"] = store.stage_stats()  # {kind: {stage: {pending|done|failed|skipped: n}}}
+    loaded: Dict[str, int] = {}
+    photos: Dict[str, int] = {}
+    with store._conn() as c:  # noqa: SLF001
+        for (raw,) in c.execute("SELECT persist_json FROM jobs WHERE persist_json IS NOT NULL"):
+            try:
+                p = json.loads(raw)
+            except ValueError:
+                continue
+            for bucket, what in ((loaded, p.get("action") or p.get("status")), (photos, p.get("image"))):
+                if what:
+                    bucket[str(what)] = bucket.get(str(what), 0) + 1
+    out["loaded_into_database"] = loaded  # what the loader did per file: fill_existing, stage_new, flag_ambiguous, already_loaded, stored ...
+    out["photographs"] = photos           # uploaded / stored / no_image / skipped_has_photo / skipped_no_ir54_row
     return out

@@ -1,8 +1,11 @@
-# Batch OCR of every interrogation report and charge sheet listed in the database (read-only). Windows.
+# Batch OCR of every interrogation report and charge sheet listed in the database. Windows.
+# Originals are read from MinIO into memory (never downloaded to disk); with BATCH_AUTO_PERSIST=yes + BATCH_ALLOW_DB_WRITES=yes the
+# workers also load their own results and store the IR photographs in MinIO. See ocr_batch\RUNBOOK.md.
 #   .\run_batch.ps1 doctor [--deep]      check this machine first
-#   .\run_batch.ps1 manifest [--limit N] queue the files
+#   .\run_batch.ps1 manifest [--limit N] queue the files that are not stored yet
 #   .\run_batch.ps1 run                  process (resumable; Ctrl+C stops cleanly)
-#   .\run_batch.ps1 status | report | retry-failed
+#   .\run_batch.ps1 status | report
+#   .\run_batch.ps1 retry-failed [--stage ocr_persist|images_upload|...]   retry only the failed stage
 # Uses the interpreter in $env:BATCH_PYTHON, else the CHARGE_SHEET_OCR environment, else .venv, else python on PATH.
 param([Parameter(ValueFromRemainingArguments = $true)] $Rest)
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path

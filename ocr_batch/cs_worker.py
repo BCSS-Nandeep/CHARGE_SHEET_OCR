@@ -28,6 +28,7 @@ def _prepare_env(settings, worker_id: str) -> None:
     work = settings.work_dir / worker_id
     work.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("PPSTRUCTURE_ENABLED", "false")
+    os.environ["DOCLING_ENABLED"] = "false"  # its assist saves a one-page copy of the PDF to a temp file: nothing of the original goes to disk
     # the vendored .env switches the vision model on; on a CPU it needs minutes per page, so it is opt-in here
     os.environ["VLM_ENABLED"] = "true" if settings.cs_use_vlm else "false"
     os.environ["UPLOAD_DIR"] = str(work / "uploads")
@@ -42,8 +43,10 @@ def _get_extractor():
     global _extractor
     if _extractor is None:
         from app.services.extraction_service import ExtractionService
+        from ocr_batch.memdoc import install_memory_support
 
         _extractor = ExtractionService(db=None)
+        install_memory_support()  # the vendored PDF service now accepts the in-memory document (the snapshot itself is not edited)
     return _extractor
 
 
@@ -51,8 +54,11 @@ def process_cs(ctx):
     from ocr_batch import validate
     from ocr_batch.common import Outcome
 
+    if ctx.file_kind != "pdf":  # the vendored service reads PDFs only; a Word file would fail every attempt
+        return Outcome("unsupported", {"processing": {"pipeline": "charge_sheet_ocr", "status": "unsupported"}},
+                       error=f"charge sheets are read from PDF only (this file is {ctx.file_kind})")
     ex = _get_extractor()
-    data = ex.process(ctx.path, progress=ctx.progress)
+    data = ex.process(ctx.doc, progress=ctx.progress)
     payload = data.model_dump(mode="json")
     pages = len(data.page_summaries)
     status = data.extraction_status.value

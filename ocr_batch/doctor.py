@@ -1,8 +1,10 @@
 """Pre-flight check for a new worker machine:  python -m ocr_batch doctor [--deep]
 
-Checks the interpreters and OCR engine, disk, CPU / RAM (and suggests worker counts), read-only database access and, with
---deep, one real download from the file server per file type. It writes nothing to any database and removes its own temp
-files. Exit code 0 = ready, 1 = something that stops the run failed.
+Checks the interpreters and OCR engine (including that each one can read a document from MEMORY and has the MinIO client),
+disk, CPU / RAM (and suggests worker counts), read-only database access, MinIO (endpoint, bucket HEAD) and, with --deep, one
+real GetObject per file type into memory (HEAD first, file type from the bytes, and a check that nothing was written under the
+work folder). It writes nothing to any database or to MinIO and creates no temp files. Exit code 0 = ready, 1 = something that
+stops the run failed.
 """
 
 from __future__ import annotations
@@ -11,7 +13,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -55,6 +56,13 @@ def suggest_workers(cpus: int, ram_gb: Optional[float]) -> Tuple[int, int]:
     return 2, max(1, min(by_cpu, by_ram))
 
 
+def _file_count(folder: Path) -> int:
+    try:
+        return sum(1 for p in folder.rglob("*") if p.is_file())
+    except OSError:
+        return 0
+
+
 def _run(py: str, code: str, cwd: Path, timeout: int = 120) -> Tuple[bool, str]:
     env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8")
     try:
@@ -89,6 +97,16 @@ def run(settings: BatchSettings, deep: bool = False, log=print) -> int:
             continue
         ok, tail = _run(py, code, cwd)
         add(OK if ok else FAIL, label, f"{py} -> {tail}")
+        if ok:  # the in-memory document bridge and the MinIO client, in THIS interpreter (they differ in what is installed)
+            ok, tail = _run(py, "from ocr_batch.memdoc import verify_memory_support; print(verify_memory_support())", cwd)
+            add(OK if ok else FAIL, f"{label}: documents read from memory", tail)
+            ok, tail = _run(py, "import boto3, botocore; print('boto3', boto3.__version__)", cwd)
+            if ok:
+                add(OK, f"{label}: MinIO client", tail)
+            else:
+                add(FAIL if settings.file_client == "boto3" else WARN, f"{label}: MinIO client",
+                    "boto3 is not installed: reading falls back to the built-in client, and photographs cannot be uploaded "
+                    "(pip install -r ocr_batch/requirements.txt)")
     if settings.cs_python and Path(settings.cs_python).exists():
         ok, tail = _run(settings.cs_python, "from app.services.ocr_service import OcrService as O; s=O(); print(s.engine_name(), 'available' if s.is_available() else 'NOT available')", cs_dir)
         add(OK if ok and "NOT" not in tail and "none" not in tail.lower() else FAIL, "OCR engine (PaddleOCR)", tail)
@@ -139,25 +157,59 @@ def run(settings: BatchSettings, deep: bool = False, log=print) -> int:
             except Exception:  # noqa: BLE001
                 pass
 
+    # object store (MinIO): originals are read into memory, nothing is downloaded to disk
+    add(OK if settings.minio_endpoint else FAIL, "MinIO endpoint",
+        f"{settings.minio_endpoint or 'not set (FILE_SERVER_BASE_URL / MINIO_ENDPOINT_URL)'} bucket '{settings.minio_bucket}'"
+        + (f" key prefix '{settings.minio_key_prefix}'" if settings.minio_key_prefix else ""))
     if not settings.configured_for_files:
         add(FAIL, "file server key", "FILE_SERVER_ACCESS_KEY / FILE_SERVER_SECRET_KEY are not set")
-    elif deep and jobs:
-        for kind, job in jobs.items():
-            if not job:
-                add(WARN, f"file download ({kind})", "no job to try")
-                continue
-            tmp = Path(tempfile.mkdtemp(prefix="ocr_doctor_"))
-            try:
-                size, _ = fileserver.download(settings.file_server_base, job["source_path"], tmp / "f.bin",
-                                              settings.file_server_access_key, settings.file_server_secret_key,
-                                              settings.file_server_region, max_bytes=settings.max_file_mb * 1024 * 1024, retries=1)
-                add(OK, f"file download ({kind})", f"{size // 1024} KB, type detected: {fileserver.detect_kind(tmp / 'f.bin')}")
-            except fileserver.FileServerError as exc:
-                add(FAIL, f"file download ({kind})", f"{exc} (HTTP 403 = wrong key or signing; the signing code has not been tried against the real server before)")
-            finally:
-                shutil.rmtree(tmp, ignore_errors=True)
-    elif not deep:
-        add(WARN, "file download", "not tried: run with --deep to download one IR and one charge sheet")
+    else:
+        store = fileserver.ObjectStore(settings, retries=1)
+        try:
+            add(OK if store.backend_name == "boto3" else WARN, "MinIO client",
+                "boto3 (SigV4, path-style)" if store.backend_name == "boto3" else "built-in read-only client (boto3 not installed in this interpreter)")
+            store.head_bucket()
+            add(OK, "MinIO bucket", f"HEAD bucket '{settings.minio_bucket}' answered")
+        except fileserver.FileServerError as exc:
+            if exc.code in ("403", "AccessDenied"):  # HEAD bucket needs ListBucket; a key that may only GetObject is still fine
+                add(WARN, "MinIO bucket", "HEAD bucket is not allowed for this key (it has no ListBucket right); reading objects may still work")
+            else:
+                add(FAIL, "MinIO bucket", f"{exc} (endpoint {settings.minio_endpoint})")
+        if deep and jobs:
+            before = _file_count(settings.work_dir)
+            for kind, job in jobs.items():
+                if not job:
+                    add(WARN, f"file read ({kind})", "no job to try")
+                    continue
+                key = fileserver.normalize_key(job["source_path"])
+                try:
+                    exists, size = store.head_object(key or "")
+                    if not exists:
+                        add(FAIL, f"file read ({kind})", f"HEAD finds no object for a file the database lists as accessible ({key})")
+                        continue
+                    data, sha = store.get_bytes(key, settings.max_file_mb * 1024 * 1024)
+                    add(OK, f"file read ({kind})", f"HEAD {size // 1024} KB, GetObject into memory {len(data) // 1024} KB, "
+                        f"type from the bytes: {fileserver.detect_kind_bytes(data)}, sha256 {sha[:12]}...")
+                except fileserver.FileServerError as exc:
+                    add(FAIL, f"file read ({kind})", f"{exc} (HTTP 403 = wrong read key)")
+            after = _file_count(settings.work_dir)
+            add(OK if after == before else FAIL, "no original on disk", f"files under {settings.work_dir}: {before} before, {after} after")
+        elif not deep:
+            add(WARN, "file read", "not tried: run with --deep to read one IR and one charge sheet from MinIO")
+
+    # automatic loading: only checked when it is switched on
+    if settings.auto_persist:
+        add(OK if settings.allow_db_writes else WARN, "auto-persist",
+            "BATCH_AUTO_PERSIST=yes and BATCH_ALLOW_DB_WRITES=yes: workers load their own results" if settings.allow_db_writes
+            else "BATCH_AUTO_PERSIST=yes but BATCH_ALLOW_DB_WRITES is not 'yes': workers will NOT write to the database")
+        if settings.auto_persist_enabled:
+            add(OK if (settings.write_pg_user and settings.write_pg_password) else FAIL, "database write login",
+                "BATCH_WRITE_PG_USER / BATCH_WRITE_PG_PASSWORD (or the BATCH_PG_* ones)")
+            target = settings.image_upload_target
+            add(OK if target == "minio" else WARN, "photograph upload",
+                {"minio": f"MinIO uploads/ with MINIO_UPLOAD_ACCESS_KEY ({settings.minio_bucket})",
+                 "tomcat": "legacy Tomcat file API only (MINIO_UPLOAD_ACCESS_KEY / SECRET not set)",
+                 "": "no target (MINIO_UPLOAD_ACCESS_KEY / SECRET or TOMCAT_FILE_UPLOAD_URL): photographs are extracted but not stored"}[target])
 
     failed = [r for r in results if r[0] == FAIL]
     log("\n" + ("READY: no blocking problem found." if not failed else f"NOT READY: {len(failed)} blocking problem(s) above."))

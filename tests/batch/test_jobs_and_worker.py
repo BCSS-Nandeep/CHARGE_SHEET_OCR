@@ -92,6 +92,9 @@ def test_file_type_is_read_from_the_bytes_not_the_name(tmp_path):
     jpg = tmp_path / "d.bin"; jpg.write_bytes(b"\xff\xd8\xff\xe0 junk")
     doc = tmp_path / "e.bin"; doc.write_bytes(b"\xd0\xcf\x11\xe0 junk")
     assert [fileserver.detect_kind(p) for p in (pdf, docx, xlsx, jpg, doc)] == ["pdf", "docx", "other", "image", "doc"]
+    # the same decision from bytes in memory (what the pipeline uses: nothing is written to disk to find out)
+    assert [fileserver.detect_kind_bytes(p.read_bytes()) for p in (pdf, docx, xlsx, jpg, doc)] == ["pdf", "docx", "other", "image", "doc"]
+    assert fileserver.detect_kind_bytes(b"") == "other" and fileserver.detect_kind_bytes(b"PK\x03\x04 not a zip") == "other"
 
 
 def test_worker_processes_skips_duplicates_and_unsupported_files(tmp_path):
@@ -105,7 +108,9 @@ def test_worker_processes_skips_duplicates_and_unsupported_files(tmp_path):
 
     def fn(ctx):
         seen.append(ctx.job_id)
-        assert ctx.file_kind == "pdf" and ctx.path.suffix == ".pdf" and ctx.meta["k"] in ("a", "b")
+        # the original is a memory buffer with the suffix the OCR code asks of a path; there is no file
+        assert ctx.file_kind == "pdf" and ctx.doc.suffix == ".pdf" and ctx.data.startswith(b"%PDF") and ctx.meta["k"] in ("a", "b")
+        assert not hasattr(ctx, "path") and not list(s.work_dir.rglob("*.*"))
         return Outcome("done", {"processing": {"pipeline": "fake"}}, pages=3, summary={"ok": True})
 
     run_worker("ir", "ir-test", fn, s, once=True, log=lambda m: None)
@@ -116,7 +121,7 @@ def test_worker_processes_skips_duplicates_and_unsupported_files(tmp_path):
     result = json.loads((s.output_dir / done["result_path"] / "result.json").read_text(encoding="utf-8"))
     assert result["schema"] == "ocr_batch_result/1.0" and result["processing"]["pipeline"] == "fake"
     assert result["source"]["detected_kind"] == "pdf" and result["processing"]["worker"] == "ir-test"
-    assert not list((s.work_dir / "ir-test").iterdir())  # the downloaded copy is removed
+    assert not list((s.work_dir / "ir-test").iterdir())  # and no copy of the original was ever made
 
 
 def test_a_crashing_file_is_retried_then_failed_without_stopping_the_worker(tmp_path):
@@ -136,4 +141,5 @@ def test_a_crashing_file_is_retried_then_failed_without_stopping_the_worker(tmp_
     run_worker("cs", "cs-test", fn, s, once=True, log=lambda m: None)  # second pass picks the retry up
     assert store.stats()["cs"] == {"done": 1, "failed": 1}
     failed = store.rows(status="failed")[0]
-    assert failed["error"].startswith("RuntimeError") and failed["attempts"] == 2
+    assert failed["error"] == "ocr: RuntimeError: cannot read page" and failed["attempts"] == 2  # the stage that failed is named
+    assert (failed["fetch_status"], failed["ocr_status"]) == ("done", "failed")
