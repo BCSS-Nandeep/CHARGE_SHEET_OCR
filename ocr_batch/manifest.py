@@ -4,8 +4,9 @@ SELECT statements are issued. Needs psycopg2 (IR interpreter / runner only).
 One job per file that the ETL reports as ``VERIFIED_ACCESSIBLE`` (a HEAD against MinIO) AND that is not stored yet: files whose
 OCR is already in ``ir_db."Ir_54_OcrReports"`` / ``public.chargesheet_ocr`` are left out (``NOT EXISTS``). The job's source
 is ``media_unified.resolved_relative_path``, which IS the MinIO object key; a row that has only a local disk path is not queued
-(that file is not in MinIO, so there is nothing to read). Each job carries the CCTNS values of the same crime / person, used
-afterwards to cross-check what the OCR read (they are never written back).
+(that file is not in MinIO, so there is nothing to read). Charge-sheet jobs include both ``chargesheet`` uploads
+(``chargesheets/…``) and ``court`` / ``COURT`` scanned copies (``Investigation/…``). Each job carries the CCTNS values of the
+same crime / person, used afterwards to cross-check what the OCR read (they are never written back).
 """
 
 from __future__ import annotations
@@ -46,21 +47,48 @@ WHERE m.attachment_category = 'interrogation/INTERROGATION_REPORT'
 
 
 def cs_sql(not_loaded: bool = True) -> str:
+    """Charge-sheet uploads (``chargesheets/…``) plus court scanned copies (``Investigation/…``, category ``COURT``).
+
+    Court rows do not join ``chargesheets_source`` (their ``parent_entity_id`` is a crime id); they are linked through
+    ``parent_crime_id`` / ``parent_entity_id`` → ``crimes_unified``.
+    """
+    not_loaded_sql = CS_NOT_LOADED if not_loaded else ""
     return f"""
-SELECT DISTINCT ON (m.media_id)
-       m.media_id, m.parent_entity_type, m.attachment_category, m.parent_entity_id AS charge_sheet_id,
-       {_KEY} AS path,
-       u.crime_id, u.chargesheet_no, u.court_name, u.court_case_num, u.source_module,
-       COALESCE(c.fir_num, cu.fir_num) AS fir_num, c.ps_name, c.district_name
-FROM public.media_unified m
-JOIN public.chargesheets_source s ON s.payload->>'charge_sheet_id' = m.parent_entity_id
-JOIN public.chargesheets_unified u ON u.source_record_id = s.source_record_id
-LEFT JOIN be_read.crime c ON c.crime_id = u.crime_id
-LEFT JOIN public.crimes_unified cu ON cu.crime_id = u.crime_id
-WHERE m.parent_entity_type IN ('chargesheet', 'court')
-  AND m.availability_status::text = 'VERIFIED_ACCESSIBLE'
-  AND {_KEY} IS NOT NULL
-{CS_NOT_LOADED if not_loaded else ''}ORDER BY m.media_id
+SELECT DISTINCT ON (media_id)
+       media_id, parent_entity_type, attachment_category, charge_sheet_id, path,
+       crime_id, chargesheet_no, court_name, court_case_num, source_module,
+       fir_num, ps_name, district_name
+FROM (
+  SELECT m.media_id, m.parent_entity_type, m.attachment_category, m.parent_entity_id AS charge_sheet_id,
+         {_KEY} AS path,
+         u.crime_id, u.chargesheet_no, u.court_name, u.court_case_num, u.source_module,
+         COALESCE(c.fir_num, cu.fir_num) AS fir_num, c.ps_name, c.district_name
+  FROM public.media_unified m
+  JOIN public.chargesheets_source s ON s.payload->>'charge_sheet_id' = m.parent_entity_id
+  JOIN public.chargesheets_unified u ON u.source_record_id = s.source_record_id
+  LEFT JOIN be_read.crime c ON c.crime_id = u.crime_id
+  LEFT JOIN public.crimes_unified cu ON cu.crime_id = u.crime_id
+  WHERE m.parent_entity_type = 'chargesheet'
+    AND m.availability_status::text = 'VERIFIED_ACCESSIBLE'
+    AND {_KEY} IS NOT NULL
+{not_loaded_sql}
+  UNION ALL
+
+  SELECT m.media_id, m.parent_entity_type, m.attachment_category, m.parent_entity_id AS charge_sheet_id,
+         {_KEY} AS path,
+         cu.crime_id, NULL::text AS chargesheet_no, NULL::text AS court_name, NULL::text AS court_case_num,
+         m.source_module,
+         COALESCE(c.fir_num, cu.fir_num) AS fir_num, c.ps_name, c.district_name
+  FROM public.media_unified m
+  LEFT JOIN public.crimes_unified cu
+         ON cu.crime_id = COALESCE(NULLIF(BTRIM(m.parent_crime_id), ''), m.parent_entity_id)
+  LEFT JOIN be_read.crime c ON c.crime_id = cu.crime_id
+  WHERE m.parent_entity_type = 'court'
+    AND m.attachment_category = 'COURT'
+    AND m.availability_status::text = 'VERIFIED_ACCESSIBLE'
+    AND {_KEY} IS NOT NULL
+{not_loaded_sql}) cs_media
+ORDER BY media_id
 """
 
 

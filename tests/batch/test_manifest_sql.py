@@ -23,12 +23,14 @@ def test_files_already_stored_are_left_out_by_anti_join_on_the_destination_table
     assert "NOT EXISTS (SELECT 1 FROM public.chargesheet_ocr r WHERE r.media_id = m.media_id::text)" in _squash(manifest.cs_sql(True))
     assert "NOT EXISTS" not in manifest.ir_sql(False) and "NOT EXISTS" not in manifest.cs_sql(False)
     assert manifest.IR_SQL == manifest.ir_sql(True) and manifest.CS_SQL == manifest.cs_sql(True)
-    for sql in (manifest.ir_sql(True), manifest.cs_sql(True)):
-        assert sql.rstrip().endswith("ORDER BY m.media_id") and "%" not in sql   # no stray format characters for the driver
+    assert manifest.ir_sql(True).rstrip().endswith("ORDER BY m.media_id") and "%" not in manifest.ir_sql(True)
+    assert manifest.cs_sql(True).rstrip().endswith("ORDER BY media_id") and "%" not in manifest.cs_sql(True)
 
 
 def test_the_selection_rules_of_the_two_kinds_are_unchanged():
     ir, cs = _squash(manifest.ir_sql()).strip(), _squash(manifest.cs_sql()).strip()
     assert "m.attachment_category = 'interrogation/INTERROGATION_REPORT'" in ir and "JOIN public.interrogation_unified iu" in ir
-    assert "m.parent_entity_type IN ('chargesheet', 'court')" in cs and "JOIN public.chargesheets_unified u" in cs
-    assert ir.startswith("SELECT DISTINCT ON (m.media_id)") and cs.startswith("SELECT DISTINCT ON (m.media_id)")
+    assert "m.parent_entity_type = 'chargesheet'" in cs and "JOIN public.chargesheets_unified u" in cs
+    assert "m.parent_entity_type = 'court'" in cs and "m.attachment_category = 'COURT'" in cs
+    assert "parent_crime_id" in cs  # court media links through crime id, not chargesheets_source
+    assert ir.startswith("SELECT DISTINCT ON (m.media_id)") and cs.startswith("SELECT DISTINCT ON (media_id)")
