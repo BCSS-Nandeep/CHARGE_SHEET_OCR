@@ -13,7 +13,7 @@ This module never connects to a database. The SQL it writes is applied only by `
   existing child tables;
 * ``ir_db."Ir_54_OcrReports"`` (one row per IR file read: provenance, confidence, the full template JSON) and
   ``ir_db."Ir_54_OcrFillAudit"`` (every value copied into an existing row, so it can be undone);
-* ``dopams_app.chargesheet_ocr``: ONE ROW PER CHARGE SHEET OCR, insert-only.
+* ``public.chargesheet_ocr``: ONE ROW PER CHARGE SHEET OCR, insert-only.
 """
 
 from __future__ import annotations
@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS ir_db."Ir_54_OcrFillAudit" (
 
     # 4. chargesheets
     out.append("-- 4. ONE ROW PER CHARGE SHEET OCR (raw content, no fixed schema), insert-only; the ETL-built chargesheet tables are not touched")
-    out.append("""CREATE TABLE IF NOT EXISTS dopams_app.chargesheet_ocr (
+    out.append("""CREATE TABLE IF NOT EXISTS public.chargesheet_ocr (
   ocr_id               BIGSERIAL PRIMARY KEY,
   media_id             TEXT NOT NULL UNIQUE,          -- media_unified.media_id of the file
   source_sha256        TEXT NOT NULL UNIQUE,
@@ -144,8 +144,8 @@ CREATE TABLE IF NOT EXISTS ir_db."Ir_54_OcrFillAudit" (
   pipeline             TEXT,
   extracted_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS chargesheet_ocr_crime ON dopams_app.chargesheet_ocr (crime_id);
-CREATE INDEX IF NOT EXISTS chargesheet_ocr_key ON dopams_app.chargesheet_ocr (cr_no, police_station);
+CREATE INDEX IF NOT EXISTS chargesheet_ocr_crime ON public.chargesheet_ocr (crime_id);
+CREATE INDEX IF NOT EXISTS chargesheet_ocr_key ON public.chargesheet_ocr (cr_no, police_station);
 """)
     return "\n".join(out) + "\n"
 

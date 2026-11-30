@@ -69,12 +69,30 @@ def test_the_photograph_goes_to_minio_under_the_documents_pattern_and_is_recorde
     key = f"uploads/IR_54_Documents/{CASE}/photograph-{CASE}.jpeg"
     assert out["status"] == "stored" and store.puts == [(key, len(b"\xff\xd8\xff photo"), "image/jpeg")]
     assert _one(conn, 'SELECT photograph, file_path FROM ir_db."Ir_54_uploaded_documents"') == (f"photograph-{CASE}.jpeg", f"uploads/IR_54_Documents/{CASE}")
-    # the profile row holds the object key (relative, like every other file) and the URL the backend builds from it
-    assert _one(conn, "SELECT entity_type, entity_id, file_path, file_url FROM dopams_app.dopams_uploads") == \
-        ("person", "P1", key, f"http://minio.test:9000/files/uploads/IR_54_Documents/{CASE.replace(' ', '%20')}/photograph-{CASE.replace(' ', '%20')}.jpeg")
+    assert _one(conn, "SELECT count(*) FROM dopams_app.dopams_uploads")[0] == 0  # photo path stays in ir_db only
     assert _one(conn, 'SELECT images->0->>\'store\', images->0->>\'file\' FROM ir_db."Ir_54_OcrReports"') == ("minio", f"photograph-{CASE}.jpeg")
-    assert A.store_image(conn, res, tmp_path, _settings(), uploader=A.minio_uploader(store))["status"] == "skipped_has_photo"
-    assert len(store.puts) == 1                                                            # never uploaded twice
+    assert A.store_image(conn, res, tmp_path, _settings(), uploader=A.minio_uploader(store))["status"] == "already_stored"
+    assert len(store.puts) == 1                                                            # same sha256 is not uploaded twice
+
+
+def test_multiple_photographs_go_to_jsonb_not_multiple_document_rows(conn, tmp_path):
+    _add_row(conn, **{"District_Commissionerate": "Medchal", "Police_Station": "Alwal PS"})
+    (tmp_path / "images").mkdir()
+    (tmp_path / "images" / "a.jpeg").write_bytes(b"\xff\xd8\xff a")
+    (tmp_path / "images" / "b.jpeg").write_bytes(b"\xff\xd8\xff b")
+    res = _result(images={"dir": "images", "saved": [{"name": "a.jpeg", "sha256": "sa"}, {"name": "b.jpeg", "sha256": "sb"}]})
+    A.load_ir(conn, res)
+    store = FakeStore()
+    out = A.store_image(conn, res, tmp_path, _settings(), uploader=A.minio_uploader(store))
+    assert out["status"] == "stored" and out["count"] == 2
+    assert [p[0] for p in store.puts] == [
+        f"uploads/IR_54_Documents/{CASE}/photograph-{CASE}-01.jpeg",
+        f"uploads/IR_54_Documents/{CASE}/photograph-{CASE}-02.jpeg",
+    ]
+    # one documents row (primary photo only); all paths live on Ir_54_OcrReports.images JSONB
+    assert _one(conn, 'SELECT count(*), min(photograph) FROM ir_db."Ir_54_uploaded_documents"') == (1, f"photograph-{CASE}-01.jpeg")
+    assert _one(conn, 'SELECT jsonb_array_length(images), images->0->>\'file\', images->1->>\'path\' FROM ir_db."Ir_54_OcrReports"') == (
+        2, f"photograph-{CASE}-01.jpeg", f"uploads/IR_54_Documents/{CASE}/photograph-{CASE}-02.jpeg")
 
 
 def test_without_any_upload_target_the_photograph_step_says_so_and_changes_nothing(conn, tmp_path):
@@ -84,17 +102,18 @@ def test_without_any_upload_target_the_photograph_step_says_so_and_changes_nothi
     assert _one(conn, 'SELECT count(*) FROM ir_db."Ir_54_uploaded_documents"')[0] == 0
 
 
-def test_a_photograph_that_appeared_while_this_one_uploaded_is_not_replaced(conn, tmp_path):
+def test_existing_document_paths_do_not_block_jsonb_path_append(conn, tmp_path):
     res = _with_photo(conn, tmp_path)
     plan = A.plan_image(conn, res, tmp_path)
-    assert plan["status"] == "ready" and plan["filename"] == f"photograph-{CASE}.jpeg"
+    assert plan["status"] == "ready" and plan["filename"] == f"photograph-{CASE}.jpeg" and len(plan["items"]) == 1
     resp = A.upload_image(plan, _settings(), A.minio_uploader(FakeStore()))
-    cur = conn.cursor()                                                                    # someone attaches their own photograph meanwhile
+    cur = conn.cursor()                                                                    # IR already has a photograph: keep that row, append JSONB only
     cur.execute('INSERT INTO ir_db."Ir_54_uploaded_documents" ("Cr_No","Police_Station","District_Commissionerate","Name_of_Accused",photograph,file_path) '
                 "VALUES ('742/2025','Alwal PS','Medchal','Ravi Kumar','their-own.jpg','x')")
     conn.commit()
-    assert A.record_image(conn, res, plan, resp, _settings())["status"] == "skipped_has_photo"
-    assert _one(conn, 'SELECT photograph FROM ir_db."Ir_54_uploaded_documents"') == ("their-own.jpg",)
+    assert A.record_image(conn, res, plan, resp, _settings())["status"] == "stored"
+    assert _one(conn, 'SELECT count(*), min(photograph) FROM ir_db."Ir_54_uploaded_documents"') == (1, "their-own.jpg")
+    assert _one(conn, 'SELECT images->0->>\'file\' FROM ir_db."Ir_54_OcrReports"') == (f"photograph-{CASE}.jpeg",)
     assert _one(conn, "SELECT count(*) FROM dopams_app.dopams_uploads")[0] == 0
 
 
@@ -167,14 +186,15 @@ def test_the_photograph_stages_run_separately_and_the_record_needs_no_second_upl
     store = FakeStore()
     monkeypatch.setattr(fileserver, "open_store", lambda settings, write=False: store)
     up = persister.upload_image(res, tmp_path)
-    assert up.status == S.DONE and up.data["store"] == "minio" and len(store.puts) == 1
+    assert up.status == S.DONE and up.data["store"] == "minio" and len(store.puts) == 1 and up.data["count"] == 1
     assert _one(conn, 'SELECT count(*) FROM ir_db."Ir_54_uploaded_documents"')[0] == 0    # nothing recorded by the upload stage
     state = S.load_state(tmp_path)["image_upload"]
     assert state["resp"]["viewUrl"].startswith("uploads/IR_54_Documents/") and state["filename"] == f"photograph-{CASE}.jpeg"
+    assert len(state["uploads"]) == 1
     rec = persister.record_image(res, tmp_path)                                            # a later attempt, from the saved reply only
     assert rec.status == S.DONE and len(store.puts) == 1
     assert _one(conn, 'SELECT photograph FROM ir_db."Ir_54_uploaded_documents"') == (f"photograph-{CASE}.jpeg",)
-    assert persister.upload_image(res, tmp_path).status == S.SKIPPED                       # the IR now has its photograph: nothing to do
+    assert persister.upload_image(res, tmp_path).status == S.SKIPPED                       # same sha already on the OCR report
 
 
 def test_a_photograph_with_no_report_row_or_no_image_is_skipped_not_failed(conn, tmp_path, persister, monkeypatch):
@@ -194,19 +214,20 @@ def test_the_record_stage_without_an_upload_record_fails_clearly(conn, tmp_path,
     assert step.status == S.FAILED and step.retryable is False and "images_upload" in step.detail
 
 
-def test_a_conflicting_object_is_skipped_when_the_photograph_was_recorded_meanwhile(conn, tmp_path, persister, monkeypatch):
+def test_a_conflicting_object_fails_clearly_even_when_documents_already_exist(conn, tmp_path, persister, monkeypatch):
     res = _with_photo(conn, tmp_path)
     store = FakeStore()
     key = f"uploads/IR_54_Documents/{CASE}/photograph-{CASE}.jpeg"
     store.objects[key] = b"another report's photograph"
     monkeypatch.setattr(fileserver, "open_store", lambda settings, write=False: store)
-    failed = persister.upload_image(res, tmp_path)                                         # same name, different bytes, nobody has recorded it
+    failed = persister.upload_image(res, tmp_path)                                         # same name, different bytes
     assert failed.status == S.FAILED and failed.retryable is False and "different content" in failed.detail
-    cur = conn.cursor()                                                                    # ... the other worker records its photograph
+    cur = conn.cursor()
     cur.execute('INSERT INTO ir_db."Ir_54_uploaded_documents" ("Cr_No","Police_Station","District_Commissionerate","Name_of_Accused",photograph,file_path) '
                 "VALUES ('742/2025','Alwal PS','Medchal','Ravi Kumar','other.jpg','x')")
     conn.commit()
-    assert persister.upload_image(res, tmp_path).status == S.SKIPPED                       # now there is nothing for this report to store
+    # existing document paths do not make this a skip: the MinIO name conflict still fails until the key is free / renamed
+    assert persister.upload_image(res, tmp_path).status == S.FAILED
 
 
 # ---------------------------------------------------------------------------------------------------------------------

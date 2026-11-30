@@ -180,7 +180,7 @@ def test_the_manifest_queues_only_real_object_keys_that_are_not_stored_yet(lab):
 
 def test_without_the_destination_tables_the_manifest_still_works_and_says_so(lab):
     cur = lab.db.cursor()
-    cur.execute('DROP TABLE ir_db."Ir_54_OcrReports" CASCADE; DROP TABLE dopams_app.chargesheet_ocr CASCADE')
+    cur.execute('DROP TABLE ir_db."Ir_54_OcrReports" CASCADE; DROP TABLE public.chargesheet_ocr CASCADE')
     lab.db.commit()
     _settings, _store, added, logs = _queue(lab, "nodest")
     assert added == {"ir": 1, "cs": 1}
@@ -204,11 +204,9 @@ def test_a_word_report_goes_from_minio_to_the_database_and_its_photograph_back_t
     stored = lab.s3.get_object(Bucket="files", Key=key)["Body"].read()
     assert stored == lab.photo and lab.s3.head_object(Bucket="files", Key=key)["ContentType"] == "image/png"   # the photograph is in MinIO
     assert _one(lab.db, 'SELECT photograph, file_path FROM ir_db."Ir_54_uploaded_documents"') == (f"photograph-{CASE}.png", f"uploads/IR_54_Documents/{CASE}")
-    entity, eid, view, url = _one(lab.db, "SELECT entity_type, entity_id, file_path, file_url FROM dopams_app.dopams_uploads")
-    assert (entity, eid, view) == ("person", "P1", key) and "photograph" in view
-    assert url == f"{lab.endpoint}/files/uploads/IR_54_Documents/Medchal-Alwal-742-2025-Ravi%20Kumar/photograph-Medchal-Alwal-742-2025-Ravi%20Kumar.png"
+    assert _one(lab.db, "SELECT count(*) FROM dopams_app.dopams_uploads")[0] == 0  # photo path stays in ir_db only
     images = _one(lab.db, 'SELECT images FROM ir_db."Ir_54_OcrReports"')[0]
-    assert images[0]["store"] == "minio" and images[0]["file"] == f"photograph-{CASE}.png" and images[0]["dopams_upload_id"]
+    assert images[0]["store"] == "minio" and images[0]["file"] == f"photograph-{CASE}.png" and images[0]["folder"] == f"uploads/IR_54_Documents/{CASE}"
     assert json.loads(row["persist_json"])["action"] == "fill_existing" and json.loads(row["persist_json"])["image"] == "stored"
 
 
@@ -225,7 +223,7 @@ def test_a_charge_sheet_goes_from_minio_to_the_database(lab):
     _run(settings, "cs", fake_cs_ocr, lab)
     row = store.get("MC")
     assert row["status"] == "done", (row["error"], row["stage_errors_json"])
-    assert _one(lab.db, "SELECT media_id, cr_no, police_station, pages, status FROM dopams_app.chargesheet_ocr") == ("MC", "742/2025", "Alwal", 1, "complete")
+    assert _one(lab.db, "SELECT media_id, cr_no, police_station, pages, status FROM public.chargesheet_ocr") == ("MC", "742/2025", "Alwal", 1, "complete")
 
 
 def test_what_is_stored_is_left_out_of_the_next_manifest_and_never_stored_twice(lab):
@@ -247,7 +245,7 @@ def test_what_is_stored_is_left_out_of_the_next_manifest_and_never_stored_twice(
     assert row["status"] == "done" and (row["images_upload_status"], row["images_db_status"]) == ("skipped", "skipped")
     assert _one(lab.db, 'SELECT count(*) FROM ir_db."Ir_54_OcrReports"')[0] == 1
     assert _one(lab.db, 'SELECT count(*) FROM ir_db."Ir_54_uploaded_documents"')[0] == 1
-    assert _one(lab.db, "SELECT count(*) FROM dopams_app.dopams_uploads")[0] == 1
+    assert _one(lab.db, "SELECT count(*) FROM dopams_app.dopams_uploads")[0] == 0
     assert lab.s3.list_objects_v2(Bucket="files")["KeyCount"] == before
 
 

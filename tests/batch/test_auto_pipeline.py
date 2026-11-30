@@ -258,7 +258,7 @@ def test_a_report_without_a_person_photograph_makes_no_photograph_calls(tmp_path
 
 
 def test_a_skipped_upload_settles_the_record_too(tmp_path):
-    p = Pipeline(tmp_path, persister=FakePersister(upload=[StepResult(S.SKIPPED, "skipped_has_photo", data={"image": "skipped_has_photo"})]))
+    p = Pipeline(tmp_path, persister=FakePersister(upload=[StepResult(S.SKIPPED, "already_stored", data={"image": "already_stored"})]))
     p.add()
     p.run()
     assert p.row()["status"] == "done" and p.persister.calls == ["persist", "upload"]

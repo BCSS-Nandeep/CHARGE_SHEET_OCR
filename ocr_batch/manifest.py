@@ -2,7 +2,7 @@
 SELECT statements are issued. Needs psycopg2 (IR interpreter / runner only).
 
 One job per file that the ETL reports as ``VERIFIED_ACCESSIBLE`` (a HEAD against MinIO) AND that is not stored yet: files whose
-OCR is already in ``ir_db."Ir_54_OcrReports"`` / ``dopams_app.chargesheet_ocr`` are left out (``NOT EXISTS``). The job's source
+OCR is already in ``ir_db."Ir_54_OcrReports"`` / ``public.chargesheet_ocr`` are left out (``NOT EXISTS``). The job's source
 is ``media_unified.resolved_relative_path``, which IS the MinIO object key; a row that has only a local disk path is not queued
 (that file is not in MinIO, so there is nothing to read). Each job carries the CCTNS values of the same crime / person, used
 afterwards to cross-check what the OCR read (they are never written back).
@@ -19,7 +19,7 @@ from ocr_batch.config import BatchSettings
 _KEY = "NULLIF(BTRIM(m.resolved_relative_path), '')"
 
 IR_DEST = 'ir_db."Ir_54_OcrReports"'
-CS_DEST = "dopams_app.chargesheet_ocr"
+CS_DEST = "public.chargesheet_ocr"
 # media_id is TEXT UNIQUE in both tables; the cast is on the media_unified side so the unique index is used
 IR_NOT_LOADED = f"  AND NOT EXISTS (SELECT 1 FROM {IR_DEST} r WHERE r.media_id = m.media_id::text)\n"
 CS_NOT_LOADED = f"  AND NOT EXISTS (SELECT 1 FROM {CS_DEST} r WHERE r.media_id = m.media_id::text)\n"

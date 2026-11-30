@@ -716,7 +716,7 @@ CREATE TABLE IF NOT EXISTS ir_db."Ir_54_OcrFillAudit" (
 );
 
 -- 4. ONE ROW PER CHARGE SHEET OCR (raw content, no fixed schema), insert-only; the ETL-built chargesheet tables are not touched
-CREATE TABLE IF NOT EXISTS dopams_app.chargesheet_ocr (
+CREATE TABLE IF NOT EXISTS public.chargesheet_ocr (
   ocr_id               BIGSERIAL PRIMARY KEY,
   media_id             TEXT NOT NULL UNIQUE,          -- media_unified.media_id of the file
   source_sha256        TEXT NOT NULL UNIQUE,
@@ -734,6 +734,6 @@ CREATE TABLE IF NOT EXISTS dopams_app.chargesheet_ocr (
   pipeline             TEXT,
   extracted_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS chargesheet_ocr_crime ON dopams_app.chargesheet_ocr (crime_id);
-CREATE INDEX IF NOT EXISTS chargesheet_ocr_key ON dopams_app.chargesheet_ocr (cr_no, police_station);
+CREATE INDEX IF NOT EXISTS chargesheet_ocr_crime ON public.chargesheet_ocr (crime_id);
+CREATE INDEX IF NOT EXISTS chargesheet_ocr_key ON public.chargesheet_ocr (cr_no, police_station);
 

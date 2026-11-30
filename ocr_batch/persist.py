@@ -111,48 +111,57 @@ class DbPersister:
 
     # -- stages: images_upload / images_db (interrogation reports) --------------------------------------------------
     def upload_image(self, result: Dict[str, Any], out_dir: Path) -> StepResult:
-        """Find out whether there is a photograph to store, then PutObject it (MinIO) and confirm. No database row is written."""
+        """Plan every new person photograph, then PutObject each (MinIO) and confirm. No database row is written."""
         from ocr_batch import apply as A
 
         def run(conn) -> StepResult:
             plan = A.plan_image(conn, result, out_dir)
-            if plan["status"] in ("no_image", "skipped_no_ir54_row", "skipped_has_photo"):
+            if plan["status"] in ("no_image", "skipped_no_ir54_row", "already_stored"):
                 return StepResult(S.SKIPPED, plan["status"], data={"image": plan["status"]})
             if plan["status"] != "ready":
                 return StepResult(S.FAILED, plan.get("detail", "photograph not usable"), retryable=bool(plan.get("retryable", True)))
             resp = A.upload_image(plan, self.settings)
             if resp.get("error"):
-                if resp["error"] == "exists_different":
-                    # another report of the same person may have stored its photograph under this name meanwhile
-                    again = A.plan_image(conn, result, out_dir)
-                    if again["status"] == "skipped_has_photo":
-                        return StepResult(S.SKIPPED, "skipped_has_photo", data={"image": "skipped_has_photo"})
                 return StepResult(S.FAILED, str(resp.get("message"))[:160], retryable=bool(resp.get("retryable", False)))
-            keep = {k: resp.get(k) for k in ("fileName", "viewUrl", "downloadUrl", "fileUrl", "store", "already_present", "etag", "size")}
-            S.save_state(out_dir, "image_upload", {"resp": keep, "folder": plan["folder"], "filename": plan["filename"]})
-            return StepResult(S.DONE, "already stored" if resp.get("already_present") else "uploaded",
-                              data={"image": "uploaded", "store": resp.get("store", "tomcat"),
-                                    "already_present": bool(resp.get("already_present"))})
+            uploads = resp.get("uploads") or []
+            S.save_state(out_dir, "image_upload", {
+                "uploads": uploads, "folder": plan["folder"], "report_id": plan["report_id"], "target": plan["target"],
+                # first-item aliases kept for older stage_state.json readers
+                "resp": (uploads[0]["resp"] if uploads else {}), "filename": (uploads[0]["filename"] if uploads else plan.get("filename")),
+            })
+            stores = {(u.get("resp") or {}).get("store") for u in uploads}
+            store = next(iter(stores - {None}), "tomcat")
+            already = all((u.get("resp") or {}).get("already_present") for u in uploads) if uploads else False
+            return StepResult(S.DONE, "already stored" if already else f"uploaded {len(uploads)}",
+                              data={"image": "uploaded", "store": store, "count": len(uploads), "already_present": already})
 
         return self._guard(run)
 
     def record_image(self, result: Dict[str, Any], out_dir: Path) -> StepResult:
-        """Write the IR-54 documents row, the profile row and the report's ``images`` entry for the photograph already stored."""
+        """Insert an ``Ir_54_uploaded_documents`` row per uploaded photograph and append ``Ir_54_OcrReports.images``."""
         from ocr_batch import apply as A
 
         def run(conn) -> StepResult:
             saved = S.load_state(out_dir).get("image_upload") or {}
-            if not saved.get("resp"):
+            uploads = saved.get("uploads")
+            if not uploads and saved.get("resp"):
+                uploads = [{"filename": saved.get("filename"), "img": {}, "resp": saved["resp"]}]
+            if not uploads:
                 return StepResult(S.FAILED, "no record of the photograph upload; run retry-failed --stage images_upload",
                                   retryable=False)
             plan = A.plan_image(conn, result, out_dir)
+            if plan["status"] == "already_stored":
+                return StepResult(S.SKIPPED, "already_stored", data={"image": "already_stored"})
+            if plan["status"] == "failed":
+                return StepResult(S.FAILED, plan.get("detail", "photograph not usable"), retryable=bool(plan.get("retryable", True)))
             if plan["status"] != "ready":
-                if plan["status"] == "failed":
-                    return StepResult(S.FAILED, plan.get("detail", "photograph not usable"), retryable=bool(plan.get("retryable", True)))
-                return StepResult(S.SKIPPED, plan["status"], data={"image": plan["status"]})
-            out = A.record_image(conn, result, plan, saved["resp"], self.settings)
+                # upload already happened: rebuild the plan bits needed to insert from saved state
+                if not (saved.get("target") and saved.get("report_id") and saved.get("folder")):
+                    return StepResult(S.SKIPPED, plan["status"], data={"image": plan["status"]})
+                plan = {"status": "ready", "target": saved["target"], "report_id": saved["report_id"], "folder": saved["folder"]}
+            out = A.record_image(conn, result, plan, {"uploads": uploads}, self.settings)
             if out["status"] == "stored":
-                return StepResult(S.DONE, "stored", data={"image": "stored", "profile_row": bool(out.get("profile_row"))})
+                return StepResult(S.DONE, "stored", data={"image": "stored", "count": out.get("count", 0)})
             return StepResult(S.SKIPPED, out["status"], data={"image": out["status"]})
 
         return self._guard(run)

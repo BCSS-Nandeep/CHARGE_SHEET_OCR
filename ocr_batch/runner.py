@@ -190,5 +190,5 @@ def report(store: JobStore) -> Dict[str, object]:
                 if what:
                     bucket[str(what)] = bucket.get(str(what), 0) + 1
     out["loaded_into_database"] = loaded  # what the loader did per file: fill_existing, stage_new, flag_ambiguous, already_loaded, stored ...
-    out["photographs"] = photos           # uploaded / stored / no_image / skipped_has_photo / skipped_no_ir54_row
+    out["photographs"] = photos           # uploaded / stored / no_image / already_stored / skipped_no_ir54_row
     return out

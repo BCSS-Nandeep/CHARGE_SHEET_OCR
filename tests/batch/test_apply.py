@@ -158,11 +158,11 @@ def test_charge_sheet_ocr_is_one_row_per_file(conn):
           "ocr": {"payload": {"fields": [{"label": "District", "value": "Medak"}]}}, "validation": {"cctns_values_found_in_text": {"fir_num": True}}}
     assert A.load_chargesheet(conn, cs)["status"] == "stored"
     assert A.load_chargesheet(conn, cs)["status"] == "already_loaded"
-    assert _one(conn, "SELECT count(*), min(cr_no), min(pages), min(keys->>'police_station') FROM dopams_app.chargesheet_ocr") == (1, "742/2025", 5, "Toopran")
+    assert _one(conn, "SELECT count(*), min(cr_no), min(pages), min(keys->>'police_station') FROM public.chargesheet_ocr") == (1, "742/2025", 5, "Toopran")
     assert A.load_chargesheet(conn, {**cs, "job_id": "CS2", "meta": {"media_id": "CS2"}, "raw": {"text": " "}})["status"] == "skipped_no_text"
 
 
-def test_photograph_goes_to_the_ir54_documents_pattern_and_the_profile_once(conn, tmp_path):
+def test_photograph_goes_to_the_ir54_documents_pattern_once(conn, tmp_path):
     _add_row(conn, **{"District_Commissionerate": "Medchal", "Police_Station": "Alwal PS"})
     (tmp_path / "images").mkdir()
     (tmp_path / "images" / "person image.jpeg").write_bytes(b"\xff\xd8\xff fake jpeg")
@@ -179,14 +179,12 @@ def test_photograph_goes_to_the_ir54_documents_pattern_and_the_profile_once(conn
     case = "Medchal-Alwal PS-742-2025-Ravi Kumar"
     assert out["status"] == "stored" and calls == [(f"uploads/IR_54_Documents/{case}", f"photograph-{case}.jpeg", 13)]
     assert _one(conn, 'SELECT photograph, file_path FROM ir_db."Ir_54_uploaded_documents"') == (f"photograph-{case}.jpeg", f"uploads/IR_54_Documents/{case}")
-    assert _one(conn, "SELECT entity_type, entity_id, doc_kind, file_url FROM dopams_app.dopams_uploads") == \
-        ("person", "P1", "MEDIA", f"http://tomcat.local/api/files/uploads/IR_54_Documents/{case}/photograph-{case}.jpeg")
-    assert "photograph" in _one(conn, "SELECT file_path FROM dopams_app.dopams_uploads")[0]  # the profile treats such a path as the face photo
-    # a second run never uploads again: the IR-54 row now has its photograph
-    assert A.store_image(conn, res, tmp_path, settings, uploader=fake_upload)["status"] == "skipped_has_photo" and len(calls) == 1
+    assert _one(conn, "SELECT count(*) FROM dopams_app.dopams_uploads")[0] == 0  # photo path stays in ir_db only
+    # a second run skips the same sha256 already noted on the OCR report
+    assert A.store_image(conn, res, tmp_path, settings, uploader=fake_upload)["status"] == "already_stored" and len(calls) == 1
 
 
-def test_an_existing_photograph_is_never_replaced_and_a_failed_upload_changes_nothing(conn, tmp_path):
+def test_existing_photograph_paths_do_not_block_jsonb_append_and_failed_upload_changes_nothing(conn, tmp_path):
     _add_row(conn)
     (tmp_path / "images").mkdir()
     (tmp_path / "images" / "a.jpg").write_bytes(b"x")
@@ -199,10 +197,17 @@ def test_an_existing_photograph_is_never_replaced_and_a_failed_upload_changes_no
     cur.execute('INSERT INTO ir_db."Ir_54_uploaded_documents" ("Cr_No","Police_Station","District_Commissionerate","Name_of_Accused",photograph,file_path) '
                 "VALUES ('742/2025','Alwal','Medchal','Ravi Kumar','their-own-photo.jpg','somewhere')")
     conn.commit()
-    called = []
-    out = A.store_image(conn, res, tmp_path, settings, uploader=lambda *a: called.append(1) or {})
-    assert out["status"] == "skipped_has_photo" and not called
-    assert _one(conn, 'SELECT photograph FROM ir_db."Ir_54_uploaded_documents"') == ("their-own-photo.jpg",)
+    calls = []
+
+    def fake_upload(url, folder, filename, data):
+        calls.append(filename)
+        return {"fileName": filename, "viewUrl": f"{folder}/{filename}"}
+
+    out = A.store_image(conn, res, tmp_path, settings, uploader=fake_upload)
+    assert out["status"] == "stored" and len(calls) == 1
+    # documents row unchanged; new path only on Ir_54_OcrReports.images JSONB
+    assert _one(conn, 'SELECT count(*), min(photograph) FROM ir_db."Ir_54_uploaded_documents"') == (1, "their-own-photo.jpg")
+    assert _one(conn, 'SELECT images->0->>\'file\' FROM ir_db."Ir_54_OcrReports"')[0] == "photograph-Medchal-Alwal-742-2025-Ravi Kumar.jpg"
 
 
 def test_writes_are_refused_unless_every_guard_is_satisfied(monkeypatch):

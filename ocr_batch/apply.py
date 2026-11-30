@@ -16,12 +16,13 @@ What it does, per IR result (one transaction each; a failure rolls that one repo
   ``--insert-new``, a new IR-54 row is inserted (created_by = 'ocr_batch');
 * child rows (family, associates, previous cases, drugs, ...) are added only when that IR has none of that kind yet;
 * the report itself (provenance, confidence, the full template JSON) goes to ``Ir_54_OcrReports``.
-Charge sheets: one insert-only row per file in ``dopams_app.chargesheet_ocr``.
-Photographs: uploaded once as ``photograph-<case>.<ext>`` in ``uploads/IR_54_Documents/<case>`` (the IR-54 documents pattern) -
-to MinIO with PutObject + a HEAD that confirms it when the upload key is configured, else through the legacy Tomcat file API -
-and recorded in ``Ir_54_uploaded_documents`` (only if the IR has no photograph yet) and in ``dopams_app.dopams_uploads``
-(entity ``person``) which the profile page already shows. Upload and database record are separate steps (``plan_image``,
-``upload_image``, ``record_image``) so the pipeline can track and retry them one by one; ``store_image`` runs all three.
+Charge sheets: one insert-only row per file in ``public.chargesheet_ocr``.
+Photographs: every person image extracted from the IR is uploaded under ``uploads/IR_54_Documents/<case>/`` (MinIO PutObject +
+HEAD, or the legacy Tomcat file API). **All media paths are kept as JSONB** on ``ir_db."Ir_54_OcrReports".images`` (array of
+``{file, folder, viewUrl, sha256, store}``) — never as multiple ``Ir_54_uploaded_documents`` rows. At most one documents row is
+touched: if ``photograph`` is empty it is filled with the first file and ``file_path`` with the folder; an existing photograph is
+left alone. Same sha256 is not uploaded twice. Upload and database record are separate steps (``plan_image``, ``upload_image``,
+``record_image``); ``store_image`` runs all three.
 """
 
 from __future__ import annotations
@@ -242,7 +243,7 @@ def load_chargesheet(conn, result: Dict[str, Any]) -> Dict[str, Any]:
     keys = (result.get("keys") or {}).get("keys") or extract_keys(payload.get("fields", []), raw_text)["keys"]
     pr = result.get("processing") or {}
     cur.execute(
-        """INSERT INTO dopams_app.chargesheet_ocr (media_id, source_sha256, charge_sheet_id, crime_id, cr_no, police_station, pages,
+        """INSERT INTO public.chargesheet_ocr (media_id, source_sha256, charge_sheet_id, crime_id, cr_no, police_station, pages,
              pages_ocr, status, keys, cctns_values_found, fields, raw_text, pipeline)
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
         (meta.get("media_id") or result.get("job_id"), (result.get("source") or {}).get("sha256"), meta.get("charge_sheet_id"),
@@ -313,10 +314,33 @@ def resolve_uploader(settings, uploader=None):
     return None, ""
 
 
+def _recorded_image_shas(images_json: Any) -> set:
+    """sha256 values already noted on ``Ir_54_OcrReports.images`` (skip re-upload of the same bytes)."""
+    out = set()
+    if isinstance(images_json, str):
+        try:
+            images_json = json.loads(images_json)
+        except ValueError:
+            return out
+    for entry in images_json or []:
+        if isinstance(entry, dict) and entry.get("sha256"):
+            out.add(entry["sha256"])
+    return out
+
+
+def _photo_filename(folder_case: str, img: Dict[str, Any], index: int, total: int) -> str:
+    ext = Path(img.get("name") or "").suffix.lower() or ".jpg"
+    if total == 1:
+        return f"photograph-{folder_case}{ext}"
+    return f"photograph-{folder_case}-{index:02d}{ext}"
+
+
 def plan_image(conn, result: Dict[str, Any], result_dir: Path) -> Dict[str, Any]:
-    """Read-only first step: is there a photograph to store, does the report belong to an IR-54 row, has that IR no photograph yet,
-    and where would the file go. ``status`` is ``ready`` or one of ``no_image`` / ``skipped_no_ir54_row`` / ``skipped_has_photo`` /
-    ``failed``. The transaction is closed before returning (nothing is held open while the file uploads)."""
+    """Read-only first step: which person images still need storing, and where they go.
+
+    ``status`` is ``ready`` (one or more items) or ``no_image`` / ``skipped_no_ir54_row`` / ``already_stored`` / ``failed``.
+    Existing rows in ``Ir_54_uploaded_documents`` do **not** block new photos; only a sha256 already on the OCR report is skipped.
+    The transaction is closed before returning (nothing is held open while files upload)."""
     cur = conn.cursor()
     meta = result.get("meta") or {}
     media_id = meta.get("media_id") or result.get("job_id")
@@ -330,85 +354,98 @@ def plan_image(conn, result: Dict[str, Any], result_dir: Path) -> Dict[str, Any]
         conn.rollback()
         return {"status": "skipped_no_ir54_row"}            # the report was not tied to an IR-54 row: no folder to put it in
     report_id, ir_name, dist, ps, cr, name, person_id, images = rep
-    target = {"IR_of_Accused": ir_name, "District_Commissionerate": dist, "Police_Station": ps, "Cr_No": cr, "Name_of_Accused": name}
-    kc, kargs = _key_cond(target)
-    cur.execute(f'SELECT 1 FROM ir_db."Ir_54_uploaded_documents" WHERE {kc} AND nullif(btrim(photograph), \'\') IS NOT NULL LIMIT 1', kargs)
-    if cur.fetchone():
-        conn.rollback()
-        return {"status": "skipped_has_photo"}              # IR-54 already has a photograph: never replaced
     conn.rollback()
-    img = saved[0]
-    src = result_dir / (result.get("images") or {}).get("dir", "images") / img["name"]
-    if not src.is_file():
-        return {"status": "failed", "detail": "image file missing", "retryable": False}
+    target = {"IR_of_Accused": ir_name, "District_Commissionerate": dist, "Police_Station": ps, "Cr_No": cr, "Name_of_Accused": name}
+    recorded = _recorded_image_shas(images)
     folder_case = case_folder(target)
-    ext = Path(img["name"]).suffix.lower() or ".jpg"
-    return {"status": "ready", "report_id": report_id, "person_id": person_id, "target": target, "img": img, "src": src,
-            "filename": f"photograph-{folder_case}{ext}", "folder": f"uploads/IR_54_Documents/{folder_case}"}
+    folder = f"uploads/IR_54_Documents/{folder_case}"
+    img_dir = result_dir / (result.get("images") or {}).get("dir", "images")
+    pending = [img for img in saved if not (img.get("sha256") and img["sha256"] in recorded)]
+    if not pending:
+        return {"status": "already_stored"}
+    items: List[Dict[str, Any]] = []
+    total = len(pending)
+    for i, img in enumerate(pending, start=1):
+        src = img_dir / img["name"]
+        if not src.is_file():
+            return {"status": "failed", "detail": "image file missing", "retryable": False}
+        items.append({"img": img, "src": src, "filename": _photo_filename(folder_case, img, i, total)})
+    first = items[0]
+    return {"status": "ready", "report_id": report_id, "person_id": person_id, "target": target, "folder": folder,
+            "items": items, "img": first["img"], "src": first["src"], "filename": first["filename"]}
 
 
 def upload_image(plan: Dict[str, Any], settings, uploader=None) -> Dict[str, Any]:
-    """Second step: put the file where the IR-54 screens expect it. Returns the uploader's reply (``viewUrl`` ...), or
+    """Second step: PutObject (or Tomcat) for every planned image. Returns ``{"uploads": [...]}`` or
     ``{"error", "message", "retryable"}``. Touches no database."""
     up, _label = resolve_uploader(settings, uploader)
     if up is None:
         return {"error": "no_target", "message": "no photograph upload target: set MINIO_UPLOAD_ACCESS_KEY / MINIO_UPLOAD_SECRET_KEY "
                 "(or the legacy TOMCAT_FILE_UPLOAD_URL)", "retryable": False}
-    try:
-        data = plan["src"].read_bytes()
-    except OSError:
+    items = plan.get("items")
+    if not items and plan.get("src") is not None:
+        items = [{"img": plan.get("img") or {}, "src": plan["src"], "filename": plan["filename"]}]
+    if not items:
         return {"error": "no_file", "message": "image file missing", "retryable": False}
-    try:
-        resp = up(settings.tomcat_upload_url, plan["folder"], plan["filename"], data)
-    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:  # the legacy Tomcat API raises instead of answering
-        return {"error": "network", "message": f"upload failed: {type(exc).__name__}", "retryable": True}
-    if resp.get("error") or not resp.get("viewUrl"):
-        return {"error": resp.get("error") or "no_view_url", "retryable": bool(resp.get("retryable", False)),
-                "message": str(resp.get("message") or resp.get("error") or "no viewUrl in reply")[:160]}
-    return resp
+    uploads: List[Dict[str, Any]] = []
+    for it in items:
+        try:
+            data = it["src"].read_bytes()
+        except OSError:
+            return {"error": "no_file", "message": "image file missing", "retryable": False}
+        try:
+            resp = up(settings.tomcat_upload_url, plan["folder"], it["filename"], data)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:  # the legacy Tomcat API raises instead of answering
+            return {"error": "network", "message": f"upload failed: {type(exc).__name__}", "retryable": True}
+        if resp.get("error") or not resp.get("viewUrl"):
+            return {"error": resp.get("error") or "no_view_url", "retryable": bool(resp.get("retryable", False)),
+                    "message": str(resp.get("message") or resp.get("error") or "no viewUrl in reply")[:160]}
+        keep = {k: resp.get(k) for k in ("fileName", "viewUrl", "downloadUrl", "fileUrl", "store", "already_present", "etag", "size")}
+        uploads.append({"filename": it["filename"], "img": it.get("img") or {}, "resp": keep})
+    return {"uploads": uploads}
 
 
 def record_image(conn, result: Dict[str, Any], plan: Dict[str, Any], resp: Dict[str, Any], settings) -> Dict[str, Any]:
-    """Third step, one transaction: map the stored photograph to the IR-54 row and to the person's profile. The 'no photograph yet'
-    condition is checked again here, so a photograph that appeared while this one was uploading is never replaced."""
+    """Third step, one transaction: append every uploaded path to ``Ir_54_OcrReports.images`` (JSONB) and, at most once, fill
+    an empty ``Ir_54_uploaded_documents.photograph`` with the first file. Never creates one documents row per image."""
     cur = conn.cursor()
-    target, person_id, report_id, img, src = plan["target"], plan["person_id"], plan["report_id"], plan["img"], plan["src"]
-    folder, filename = plan["folder"], plan["filename"]
-    kc, kargs = _key_cond(target)
-    cur.execute(f'SELECT 1 FROM ir_db."Ir_54_uploaded_documents" WHERE {kc} AND nullif(btrim(photograph), \'\') IS NOT NULL LIMIT 1', kargs)
-    if cur.fetchone():
+    target, report_id, folder = plan["target"], plan["report_id"], plan["folder"]
+    if resp.get("uploads"):
+        uploads = resp["uploads"]
+    else:  # single-reply shape from an older caller / saved state
+        uploads = [{"filename": plan.get("filename"), "img": plan.get("img") or {}, "resp": resp}]
+    entries: List[Dict[str, Any]] = []
+    for u in uploads:
+        stored_name = (u.get("resp") or {}).get("fileName") or u.get("filename")
+        entry = {"sha256": (u.get("img") or {}).get("sha256"), "file": stored_name, "folder": folder,
+                 "path": f"{folder}/{stored_name}", "viewUrl": (u.get("resp") or {}).get("viewUrl")}
+        if (u.get("resp") or {}).get("store"):
+            entry["store"] = u["resp"]["store"]
+        entries.append(entry)
+    if not entries:
         conn.rollback()
-        return {"status": "skipped_has_photo"}
-    stored_name = resp.get("fileName") or filename
-    # IR-54 documents row: fill the photograph where it is empty, else add a row (same shape as the existing ones)
+        return {"status": "no_image"}
+
+    # single documents row: fill empty photograph with the first file only; never insert extra rows for more pics
+    first_name = entries[0]["file"]
+    kc, kargs = _key_cond(target)
     cur.execute(f'UPDATE ir_db."Ir_54_uploaded_documents" SET photograph = %s, file_path = coalesce(nullif(btrim(file_path), \'\'), %s) '
-                f"WHERE {kc} AND nullif(btrim(photograph), '') IS NULL", [stored_name, folder] + kargs)
+                f"WHERE {kc} AND nullif(btrim(photograph), '') IS NULL", [first_name, folder] + kargs)
     if cur.rowcount == 0:
-        types = table_types(cur, "ir_db", "Ir_54_uploaded_documents")
-        _insert(cur, 'ir_db."Ir_54_uploaded_documents"', {**target, "photograph": stored_name, "file_path": folder, "created_by": ACTOR,
-                                                           "created_at": datetime.datetime.now()}, types)
-    profile_row = None
-    if person_id:                                           # the profile page lists dopams_uploads rows of entity 'person'
-        view = resp["viewUrl"]
-        cur.execute("SELECT id FROM dopams_app.dopams_uploads WHERE entity_type='person' AND entity_id=%s AND file_path=%s AND NOT is_deleted",
-                    (person_id, view))
+        cur.execute(f'SELECT 1 FROM ir_db."Ir_54_uploaded_documents" WHERE {kc} LIMIT 1', kargs)
         if not cur.fetchone():
-            file_url = resp.get("fileUrl") or ((settings.tomcat_api_url + view) if settings.tomcat_api_url and not view.startswith("http")
-                                               else resp.get("downloadUrl"))
-            cur.execute("INSERT INTO dopams_app.dopams_uploads (entity_type, entity_id, doc_kind, file_name, file_path, file_url, mime_type, size_bytes) "
-                        "VALUES ('person', %s, 'MEDIA', %s, %s, %s, %s, %s) RETURNING id::text",
-                        (person_id, stored_name, view, file_url, mimetypes.guess_type(stored_name)[0], src.stat().st_size))
-            profile_row = cur.fetchone()[0]
-    entry = {"sha256": img.get("sha256"), "file": stored_name, "folder": folder, "dopams_upload_id": profile_row}
-    if resp.get("store"):
-        entry["store"] = resp["store"]
-    cur.execute(f"UPDATE {IR_REPORTS} SET images = coalesce(images, '[]'::jsonb) || %s::jsonb WHERE report_id = %s", (json.dumps([entry]), report_id))
+            types = table_types(cur, "ir_db", "Ir_54_uploaded_documents")
+            _insert(cur, 'ir_db."Ir_54_uploaded_documents"', {**target, "photograph": first_name, "file_path": folder,
+                                                               "created_by": ACTOR, "created_at": datetime.datetime.now()}, types)
+
+    cur.execute(f"UPDATE {IR_REPORTS} SET images = coalesce(images, '[]'::jsonb) || %s::jsonb WHERE report_id = %s",
+                (json.dumps(entries), report_id))
     conn.commit()
-    return {"status": "stored", "folder": folder, "profile_row": bool(profile_row)}
+    return {"status": "stored", "folder": folder, "count": len(entries)}
 
 
 def store_image(conn, result: Dict[str, Any], result_dir: Path, settings, uploader=None) -> Dict[str, Any]:
-    """Store the report's photograph once; map it to the IR-54 row and to the person's profile (plan -> upload -> record)."""
+    """Store every new person photograph; paths go to ``Ir_54_OcrReports.images`` JSONB (plan -> upload -> record)."""
     plan = plan_image(conn, result, result_dir)
     if plan["status"] != "ready":
         return {k: v for k, v in plan.items() if k in ("status", "detail")}

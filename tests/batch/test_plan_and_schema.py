@@ -91,8 +91,8 @@ def test_generated_schema_follows_the_template_and_is_additive():
     assert 'ADD COLUMN IF NOT EXISTS "Physical_Hair" TEXT' in sql and 'ADD COLUMN IF NOT EXISTS "Socio_Living_Status" TEXT' in sql
     # child tables carry the 7 header columns the existing IR-54 child tables use
     assert 'CREATE TABLE IF NOT EXISTS ir_db."Ir_54_FamilyMembers"' in sql and all(f'"{h}" VARCHAR' in sql for h in T.HEADER_KEY)
-    assert "dopams_app.chargesheet_ocr" in sql
+    assert "public.chargesheet_ocr" in sql
     upper = "\n".join(ln for ln in sql.splitlines() if not ln.lstrip().startswith("--")).upper()   # statements only, not comments
-    assert "CREATE SCHEMA" not in upper                      # no new schema: only the existing ir_db / dopams_app are used
+    assert "CREATE SCHEMA" not in upper                      # no new schema: uses existing ir_db / public
     for forbidden in ("DROP ", "TRUNCATE", "DELETE FROM", "UPDATE "):
         assert forbidden not in upper, forbidden

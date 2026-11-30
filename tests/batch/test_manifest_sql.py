@@ -20,7 +20,7 @@ def test_the_source_is_the_minio_key_and_never_a_disk_path():
 
 def test_files_already_stored_are_left_out_by_anti_join_on_the_destination_tables():
     assert 'NOT EXISTS (SELECT 1 FROM ir_db."Ir_54_OcrReports" r WHERE r.media_id = m.media_id::text)' in _squash(manifest.ir_sql(True))
-    assert "NOT EXISTS (SELECT 1 FROM dopams_app.chargesheet_ocr r WHERE r.media_id = m.media_id::text)" in _squash(manifest.cs_sql(True))
+    assert "NOT EXISTS (SELECT 1 FROM public.chargesheet_ocr r WHERE r.media_id = m.media_id::text)" in _squash(manifest.cs_sql(True))
     assert "NOT EXISTS" not in manifest.ir_sql(False) and "NOT EXISTS" not in manifest.cs_sql(False)
     assert manifest.IR_SQL == manifest.ir_sql(True) and manifest.CS_SQL == manifest.cs_sql(True)
     for sql in (manifest.ir_sql(True), manifest.cs_sql(True)):
