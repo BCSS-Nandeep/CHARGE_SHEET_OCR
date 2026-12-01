@@ -116,6 +116,11 @@ class FakeBackend:
         self.objects[key] = data
         return hashlib.md5(data).hexdigest()
 
+    def list_prefix(self, prefix, max_keys=5):
+        self.calls.append(("list", prefix))
+        self._maybe_fail()
+        return sorted(k for k in self.objects if k.startswith(prefix))[:max_keys]
+
     def head_bucket(self):
         self.calls.append(("head_bucket",))
         self._maybe_fail()
@@ -178,11 +183,53 @@ def test_a_file_over_the_limit_is_refused_without_reading_it(tmp_path):
 def test_empty_missing_and_forbidden_files_are_not_retried(tmp_path):
     backend = FakeBackend({"empty": b""})
     store = _store(tmp_path, backend)
-    for key, message in (("empty", "empty file"), ("nothere", "404")):
-        backend.calls.clear()
-        with pytest.raises(FileServerError, match=message) as exc:
-            store.get_bytes(key, 1024)
-        assert exc.value.retryable is False and len(backend.calls) == 1 and store.sleeps == []
+    backend.calls.clear()
+    with pytest.raises(FileServerError, match="empty file") as exc:
+        store.get_bytes("empty", 1024)
+    assert exc.value.retryable is False and len(backend.calls) == 1 and store.sleeps == []
+    backend.calls.clear()
+    # a true 404 also tries to resolve a missing extension (see below); nothing matches, so the original error stands
+    with pytest.raises(FileServerError, match="404") as exc:
+        store.get_bytes("nothere", 1024)
+    assert exc.value.retryable is False and backend.calls == [("get", "nothere"), ("list", "nothere")] and store.sleeps == []
+
+
+def test_a_key_missing_its_extension_is_resolved_by_listing_the_exact_prefix(tmp_path):
+    # media_unified.resolved_relative_path lacks the extension for IR / plain charge-sheet uploads; the real object has it
+    backend = FakeBackend({"chargesheets/28046315-abcd.pdf": b"%PDF charge sheet"})
+    store = _store(tmp_path, backend)
+    data, sha = store.get_bytes("chargesheets/28046315-abcd", 1024)
+    assert data == b"%PDF charge sheet" and sha == hashlib.sha256(data).hexdigest()
+    assert backend.calls == [("get", "chargesheets/28046315-abcd"), ("list", "chargesheets/28046315-abcd"),
+                             ("get", "chargesheets/28046315-abcd.pdf")]
+
+
+def test_head_and_head_object_resolve_a_missing_extension_too(tmp_path):
+    backend = FakeBackend({"interrogations/interrogationreport/r1.pdf": b"%PDF ir"})
+    store = _store(tmp_path, backend)
+    info = store.head("interrogations/interrogationreport/r1")
+    assert info == ObjectInfo(len(b"%PDF ir"), hashlib.md5(b"%PDF ir").hexdigest())
+    assert store.head_object("interrogations/interrogationreport/r1") == (True, len(b"%PDF ir"))
+
+
+def test_extension_resolution_never_guesses_when_ambiguous_or_truly_missing(tmp_path):
+    backend = FakeBackend({"chargesheets/x.pdf": b"a", "chargesheets/x.docx": b"b"})
+    store = _store(tmp_path, backend)
+    with pytest.raises(FileServerError, match="404"):           # two candidates: refuse to pick one
+        store.get_bytes("chargesheets/x", 1024)
+    assert store.head("chargesheets/y") is None                 # no candidate at all: stays "not found"
+    # a sibling file sharing the same prefix text (not this file plus an extension) is never mistaken for a match
+    backend2 = FakeBackend({"chargesheets/x-2.pdf": b"a"})
+    assert _store(tmp_path, backend2).head("chargesheets/x") is None
+
+
+def test_extension_resolution_is_not_tried_for_errors_that_are_not_not_found(tmp_path):
+    backend = FakeBackend({"chargesheets/x.pdf": b"%PDF"})
+    store = _store(tmp_path, backend)
+    backend.fail_next = [FileServerError("forbidden", retryable=False, code="403")]
+    with pytest.raises(FileServerError, match="forbidden") as exc:
+        store.get_bytes("chargesheets/x", 1024)
+    assert exc.value.retryable is False and [c[0] for c in backend.calls] == ["get"]   # no "list" attempted
 
 
 def test_transient_failures_are_retried_with_backoff_then_reported_as_retryable(tmp_path):
@@ -344,6 +391,11 @@ def test_the_boto3_backend_maps_head_get_put_onto_the_client_calls(tmp_path):
             self.objects[Key] = Body
             return {"ETag": '"def"'}
 
+        def list_objects_v2(self, Bucket, Prefix, MaxKeys=5):
+            self.calls.append(("list", Bucket, Prefix))
+            keys = sorted(k for k in self.objects if k.startswith(Prefix))[:MaxKeys]
+            return {"Contents": [{"Key": k} for k in keys]}
+
         def head_bucket(self, Bucket):
             self.calls.append(("head_bucket", Bucket))
             raise ClientErr(403, "403")
@@ -358,6 +410,7 @@ def test_the_boto3_backend_maps_head_get_put_onto_the_client_calls(tmp_path):
     with pytest.raises(FileServerError) as exc:
         be.open_get("missing")
     assert exc.value.retryable is False and exc.value.code == "NoSuchKey"
+    assert be.list_prefix("uploads/a") == ["uploads/a.jpg"] and be.list_prefix("nope/") == []
     with pytest.raises(FileServerError) as exc:
         be.head_bucket()
     assert exc.value.code == "403"                                          # doctor treats this as "key has no ListBucket"
@@ -405,6 +458,9 @@ def test_boto3_reads_into_memory_over_http(tmp_path, s3_server):
     with pytest.raises(FileServerError) as exc:
         store.get_bytes("chargesheets/zzz.pdf", 1024)
     assert exc.value.retryable is False and "404" in str(exc.value)
+    # resolved_relative_path without its extension (the live bug): a real ListObjectsV2 finds the one match
+    assert store.get_bytes("chargesheets/c 1", 1024)[0] == b"%PDF-1.4 charge sheet"
+    assert store.head_object("chargesheets/c 1") == (True, 21)
     with pytest.raises(FileServerError, match="empty file"):
         store.get_bytes("chargesheets/empty.pdf", 1024)
     with pytest.raises(FileServerError, match="larger than"):
@@ -439,6 +495,9 @@ def test_the_builtin_client_reads_the_same_objects_over_http(tmp_path, s3_server
     with pytest.raises(FileServerError) as exc:
         store.get_bytes("chargesheets/zzz.pdf", 1024)
     assert exc.value.retryable is False
+    # the urllib fallback's own ListObjectsV2 (signed GET + XML) resolves a missing extension too
+    assert store.get_bytes("chargesheets/c 1", 1024)[0] == b"%PDF-1.4 charge sheet"
+    assert store.head_object("chargesheets/c 1") == (True, 21)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

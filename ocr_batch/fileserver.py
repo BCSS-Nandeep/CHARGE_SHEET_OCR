@@ -5,6 +5,11 @@
 * ``ObjectStore.put_bytes`` is PutObject followed by a HEAD that confirms it (the ETL's ``upload_and_confirm`` semantics). It
   refuses any key outside ``uploads/`` and never overwrites an object that holds different content.
 * ``head_object`` answers "is it there, how big" and never raises.
+* ``media_unified.resolved_relative_path`` is missing its file extension for IR and plain charge-sheet uploads (confirmed live:
+  the DB has ``chargesheets/<uuid>``, the real object is ``chargesheets/<uuid>.pdf``; court paths already carry theirs, so they
+  are not affected) and no other column records it. ``get_bytes`` / ``head`` fall back to listing that exact prefix and use the
+  object it finds -- but only when there is exactly one; two or more (or none) leaves the original "not found" standing rather
+  than guess.
 
 boto3 is the primary client (SigV4, path-style addressing, like the ETL and the backend). When boto3 is not installed (or
 ``FILE_SERVER_CLIENT=urllib``) a standard-library SigV4 client does the READ side (GET / HEAD); writing needs boto3.
@@ -27,7 +32,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 EMPTY_BODY_HASH = hashlib.sha256(b"").hexdigest()
 CHUNK = 1024 * 1024
@@ -160,6 +165,13 @@ class _Boto3Backend:
             raise translate(exc, "PUT") from None
         return str(r.get("ETag") or "").strip('"')
 
+    def list_prefix(self, prefix: str, max_keys: int = 5) -> List[str]:
+        try:
+            r = self.client.list_objects_v2(Bucket=self.bucket, Prefix=prefix, MaxKeys=max_keys)
+        except Exception as exc:  # noqa: BLE001
+            raise translate(exc, "LIST") from None
+        return [o["Key"] for o in r.get("Contents", [])]
+
     def head_bucket(self) -> None:
         try:
             self.client.head_bucket(Bucket=self.bucket)
@@ -258,6 +270,24 @@ class _UrllibBackend:
         raise FileServerError("writing to MinIO needs boto3 (pip install -r ocr_batch/requirements.txt)", retryable=False,
                               code="no_boto3")
 
+    def list_prefix(self, prefix: str, max_keys: int = 5) -> List[str]:
+        import xml.etree.ElementTree as ET
+
+        query = urllib.parse.urlencode({"list-type": "2", "prefix": prefix, "max-keys": str(max_keys)})
+        url = f"{self.root}/?{query}"
+        signed_url, headers = sign_request("GET", url, self.access_key, self.secret_key, self.region)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(signed_url, headers=headers, method="GET"),
+                                        timeout=self.timeout) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as exc:
+            raise self._error(exc, "LIST") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            raise self._error(exc, "LIST") from None
+        ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+        root = ET.fromstring(body)  # noqa: S314 - our own signed request to the configured MinIO endpoint, not third-party input
+        return [el.text for el in root.findall("s3:Contents/s3:Key", ns) if el.text]
+
     def head_bucket(self) -> None:
         try:
             with self._request("HEAD", ""):
@@ -338,11 +368,28 @@ class ObjectStore:
         """The URL the backend builds for this key (``FILE_SERVER_BASE_URL`` + key), segments percent-encoded."""
         return self.settings.file_server_base.rstrip("/") + "/" + _quote_key(normalize_key(key) or key)
 
+    def _resolve_missing_extension(self, full_key: str) -> Optional[str]:
+        """``full_key`` does not exist as given; the real object may be the same key plus a file extension that
+        ``media_unified.resolved_relative_path`` does not record (see the module docstring). Lists that exact prefix and
+        returns the one object directly under it (``full_key`` + an extension, no further ``/``) -- or None when there is not
+        exactly one, so a missing or genuinely ambiguous file is never guessed at."""
+        try:
+            keys = self.backend.list_prefix(full_key, max_keys=5)
+        except Exception:  # noqa: BLE001 - best-effort only: a backend/key without ListBucket just leaves the original error standing
+            return None
+        candidates = [k for k in keys if k != full_key and k.startswith(full_key + ".") and "/" not in k[len(full_key) + 1:]]
+        return candidates[0] if len(candidates) == 1 else None
+
     # -- calls ------------------------------------------------------------------------------------------------------
     def head(self, key: str) -> Optional[ObjectInfo]:
         """HEAD. None = the object does not exist. Raises FileServerError for any other failure (unlike head_object)."""
         full = self._full_key(key)
-        return self._retrying(lambda: self.backend.head(full))
+        info = self._retrying(lambda: self.backend.head(full))
+        if info is None:
+            resolved = self._resolve_missing_extension(full)
+            if resolved is not None:
+                info = self._retrying(lambda: self.backend.head(resolved))
+        return info
 
     def head_object(self, key: str) -> Tuple[bool, Optional[int]]:
         """``(exists, size)``; never raises (any failure reads as 'not there')."""
@@ -358,7 +405,15 @@ class ObjectStore:
     def get_bytes(self, key: str, max_bytes: int) -> Tuple[bytes, str]:
         """GetObject into memory. Returns ``(data, sha256)``; nothing is written to disk."""
         full = self._full_key(key)
-        return self._retrying(lambda: self._get_once(full, max_bytes))
+        try:
+            return self._retrying(lambda: self._get_once(full, max_bytes))
+        except FileServerError as exc:
+            if exc.code not in _NOT_FOUND:
+                raise
+            resolved = self._resolve_missing_extension(full)
+            if resolved is None:
+                raise
+            return self._retrying(lambda: self._get_once(resolved, max_bytes))
 
     def _get_once(self, full_key: str, max_bytes: int) -> Tuple[bytes, str]:
         mb = max_bytes // (1024 * 1024)
