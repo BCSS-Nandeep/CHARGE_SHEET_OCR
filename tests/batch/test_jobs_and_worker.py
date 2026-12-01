@@ -124,6 +124,59 @@ def test_worker_processes_skips_duplicates_and_unsupported_files(tmp_path):
     assert not list((s.work_dir / "ir-test").iterdir())  # and no copy of the original was ever made
 
 
+def test_a_legacy_doc_is_converted_before_ocr_and_the_original_kind_is_still_reported(tmp_path):
+    s = _settings(tmp_path)
+    store = JobStore(s.jobs_db)
+    doc = tmp_path / "a.doc"
+    doc.write_bytes(b"\xd0\xcf\x11\xe0 legacy word bytes")
+    store.add_many([{"job_id": "local:a", "kind": "cs", "source_path": str(doc), "source_mode": "local"}])
+    converted = b"PK\x03\x04 fake docx bytes from the converter"
+    calls = []
+
+    def converter(data):
+        calls.append(data)
+        return converted
+
+    def fn(ctx):
+        assert ctx.file_kind == "docx" and ctx.doc.suffix == ".docx" and ctx.data == converted
+        return Outcome("done", {"processing": {"pipeline": "fake"}}, pages=1, summary={})
+
+    run_worker("cs", "cs-test", fn, s, once=True, log=lambda m: None, doc_converter=converter)
+    assert calls == [doc.read_bytes()]                           # the converter sees the ORIGINAL .doc bytes
+    done = store.rows(status="done")[0]
+    result = json.loads((s.output_dir / done["result_path"] / "result.json").read_text(encoding="utf-8"))
+    assert result["source"]["detected_kind"] == "doc" and result["source"]["converted_from"] == "doc"
+    assert result["source"]["sha256"] == __import__("hashlib").sha256(doc.read_bytes()).hexdigest()  # sha is of the ORIGINAL
+
+
+def test_a_doc_that_cannot_be_converted_is_failed_not_unsupported_so_it_can_be_retried(tmp_path):
+    s = _settings(tmp_path)
+    store = JobStore(s.jobs_db)
+    doc = tmp_path / "a.doc"
+    doc.write_bytes(b"\xd0\xcf\x11\xe0 legacy word bytes")
+    store.add_many([{"job_id": "local:a", "kind": "cs", "source_path": str(doc), "source_mode": "local"}])
+
+    def converter(data):
+        raise fileserver.FileServerError("legacy .doc cannot be read: LibreOffice is not installed", retryable=False, code="no_soffice")
+
+    run_worker("cs", "cs-test", lambda ctx: None, s, once=True, log=lambda m: None, doc_converter=converter)
+    row = store.rows()[0]
+    assert row["status"] == "failed" and "no soffice" not in (row["error"] or "")  # the message, not the error code, is stored
+    assert "LibreOffice is not installed" in row["error"]
+
+
+def test_a_truly_unreadable_kind_still_ends_as_unsupported_not_failed(tmp_path):
+    s = _settings(tmp_path)
+    store = JobStore(s.jobs_db)
+    jpg = tmp_path / "a.jpg"
+    jpg.write_bytes(b"\xff\xd8\xff junk")
+    store.add_many([{"job_id": "local:a", "kind": "cs", "source_path": str(jpg), "source_mode": "local"}])
+    run_worker("cs", "cs-test", lambda ctx: None, s, once=True, log=lambda m: None,
+              doc_converter=lambda data: (_ for _ in ()).throw(AssertionError("must not be called for a non-.doc file")))
+    row = store.rows()[0]
+    assert row["status"] == "unsupported" and row["detected_kind"] == "image"
+
+
 def test_a_crashing_file_is_retried_then_failed_without_stopping_the_worker(tmp_path):
     s = _settings(tmp_path)
     store = JobStore(s.jobs_db)

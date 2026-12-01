@@ -50,32 +50,59 @@ def _get_extractor():
     return _extractor
 
 
+def _docx_text(doc) -> str:
+    """Plain text of a DOCX (paragraphs, then each table as pipe-separated rows). No layout/positions, which is why DOCX
+    charge sheets get no ``fields`` -- ``cs_keys.extract_keys`` falls back to its text-regex reading for them."""
+    from docx import Document
+
+    document = Document(doc)
+    parts = [p.text for p in document.paragraphs if p.text.strip()]
+    for table in document.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    return "\n".join(parts)
+
+
 def process_cs(ctx):
     from ocr_batch import validate
     from ocr_batch.common import Outcome
+    from ocr_batch.cs_keys import extract_keys
 
-    if ctx.file_kind != "pdf":  # the vendored service reads PDFs only; a Word file would fail every attempt
+    if ctx.file_kind not in ("pdf", "docx"):  # the vendored service reads PDFs; DOCX is read natively (see _docx_text)
         return Outcome("unsupported", {"processing": {"pipeline": "charge_sheet_ocr", "status": "unsupported"}},
-                       error=f"charge sheets are read from PDF only (this file is {ctx.file_kind})")
-    ex = _get_extractor()
-    data = ex.process(ctx.doc, progress=ctx.progress)
-    payload = data.model_dump(mode="json")
-    pages = len(data.page_summaries)
-    status = data.extraction_status.value
-    texts = getattr(ex, "last_page_texts", {}) or {}
-    raw_text = "\n\n".join(f"[page {n}]\n{t}" for n, t in sorted(texts.items()))
+                       error=f"charge sheets are read from PDF or DOCX only (this file is {ctx.file_kind})")
+
+    warnings: list = []
     raw_doc = None
-    try:
-        raw_doc = ex.last_raw.model_dump(mode="json")
-    except Exception:  # noqa: BLE001
-        pass
-    scanned = sum(1 for p in data.page_summaries if p.text_source != "native")
-    warnings = list(data.extraction_warnings)[:20]
+    if ctx.file_kind == "docx":
+        pipeline = "charge_sheet_ocr_docx"
+        ctx.progress("Reading the Word document")
+        raw_text = _docx_text(ctx.doc)
+        payload: dict = {"fields": [], "document_info": {}}
+        pages, scanned = None, 0
+        status = "complete" if raw_text.strip() else "failed"
+    else:
+        pipeline = "charge_sheet_ocr"
+        ex = _get_extractor()
+        data = ex.process(ctx.doc, progress=ctx.progress)
+        payload = data.model_dump(mode="json")
+        pages = len(data.page_summaries)
+        status = data.extraction_status.value
+        texts = getattr(ex, "last_page_texts", {}) or {}
+        raw_text = "\n\n".join(f"[page {n}]\n{t}" for n, t in sorted(texts.items()))
+        try:
+            raw_doc = ex.last_raw.model_dump(mode="json")
+        except Exception:  # noqa: BLE001
+            pass
+        scanned = sum(1 for p in data.page_summaries if p.text_source != "native")
+        warnings = list(data.extraction_warnings)[:20]
+
     if status == "failed" or not raw_text.strip():
-        return Outcome("failed", {"processing": {"pipeline": "charge_sheet_ocr", "status": "failed", "pages": pages,
+        return Outcome("failed", {"processing": {"pipeline": pipeline, "status": "failed", "pages": pages,
                                                  "warnings": warnings}},
                        pages=pages, error="no usable text could be read", summary={"status": "failed"})
-    from ocr_batch.cs_keys import extract_keys
 
     keys = extract_keys(payload.get("fields", []), raw_text)
     expected = {k: ctx.meta.get(k) for k in ("cctns_fir_num", "chargesheet_no", "court_case_num")}
@@ -84,7 +111,7 @@ def process_cs(ctx):
                                                       "court_case_num": expected["court_case_num"]})
     result = {
         "meta": ctx.meta,
-        "processing": {"pipeline": "charge_sheet_ocr", "status": status, "pages": pages, "pages_ocr": scanned,
+        "processing": {"pipeline": pipeline, "status": status, "pages": pages, "pages_ocr": scanned,
                        "warnings": warnings, "document_type": payload.get("document_info", {}).get("document_type")},
         "raw": {"text": raw_text, "lines": raw_doc},
         "ocr": {"payload": payload},

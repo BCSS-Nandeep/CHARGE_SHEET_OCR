@@ -104,6 +104,7 @@ class BatchSettings:
     minio_key_prefix: str = ""      # anything FILE_SERVER_BASE_URL carries below the bucket (normally empty)
     minio_upload_access_key: str = ""    # write key for photographs: PutObject/GetObject on uploads/* only
     minio_upload_secret_key: str = ""
+    soffice_path: str = ""          # BATCH_SOFFICE_PATH: LibreOffice binary, for legacy .doc -> .docx conversion; "" = auto-detect
     file_client: str = "auto"       # 'auto' (boto3 when installed) | 'boto3' | 'urllib' (read-only fallback)
     file_server_timeout: float = 60.0
     file_server_retries: int = 3
@@ -199,6 +200,7 @@ def load_settings(overrides: Optional[Dict[str, str]] = None) -> BatchSettings:
         minio_key_prefix=base_prefix,
         minio_upload_access_key=env.get("MINIO_UPLOAD_ACCESS_KEY") or "",
         minio_upload_secret_key=env.get("MINIO_UPLOAD_SECRET_KEY") or "",
+        soffice_path=(env.get("BATCH_SOFFICE_PATH") or "").strip(),
         file_client=client if client in ("auto", "boto3", "urllib") else "auto",
         file_server_timeout=_float(env, "FILE_SERVER_TIMEOUT_SECONDS", 60.0),
         file_server_retries=max(1, _int(env, "FILE_SERVER_RETRIES", 3)),

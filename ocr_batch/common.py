@@ -4,6 +4,8 @@ A worker claims one job at a time and takes it through its stages (``ocr_batch.s
 
     fetch      GetObject from MinIO straight into memory (no file is written; ``BATCH_MAX_FILE_MB`` caps it)
     ocr        the OCR code reads the document from that memory buffer; ``result.json`` is written atomically
+               (a legacy ``.doc`` is converted to ``.docx`` first, via LibreOffice -- ``ocr_batch.docconv`` -- the one place in
+               this pipeline that writes original bytes to disk, in a private temp directory removed before it returns)
     images_extract (IR)   the person photographs are cut out of the same buffer into ``images/``
     ocr_persist           with BATCH_AUTO_PERSIST=yes and BATCH_ALLOW_DB_WRITES=yes: ``result.json`` is loaded into the database
     images_upload / images_db (IR)   the photograph is stored in MinIO (``uploads/``) and recorded
@@ -110,16 +112,18 @@ class _Run:
     """One claimed job, taken through its stages."""
 
     def __init__(self, jobs: JobStore, settings: BatchSettings, kind: str, worker_id: str, job, process_fn, extract_images_fn,
-                 persister, object_store, log, touch: Callable[[], None]):
+                 persister, object_store, log, touch: Callable[[], None], doc_converter: Optional[Callable[[bytes], bytes]] = None):
         self.jobs, self.settings, self.kind, self.worker_id, self.job = jobs, settings, kind, worker_id, job
         self.process_fn, self.extract_images_fn, self.persister = process_fn, extract_images_fn, persister
         self.object_store, self.log, self.touch = object_store, log, touch
+        self.doc_converter = doc_converter  # tests inject a fake; production converts via ocr_batch.docconv (LibreOffice)
         self.job_id: str = job["job_id"]
         self.out_dir = settings.output_dir / kind / job_dir_name(self.job_id)
         self.states: Dict[str, str] = S.states_of(job)
         self.failures: Dict[str, Tuple[bool, str]] = {}  # stage -> (retryable, reason) for the stages that failed in THIS run
         self.ctx: Optional[JobContext] = None
         self.result: Optional[Dict[str, Any]] = None
+        self.original_kind: Optional[str] = None  # set when the fetched bytes were a legacy .doc converted to .docx
         self.required: Tuple[str, ...] = S.required_stages(kind, settings, job["source_mode"])
         self.settled = False  # True once the job's final status was written by a terminal branch (duplicate / unsupported / failed OCR)
         self.t0 = time.monotonic()
@@ -166,13 +170,29 @@ class _Run:
             doc=MemoryDoc(data, "." + file_kind), file_kind=file_kind, sha256=sha, size_bytes=len(data), out_dir=self.out_dir,
             worker=self.worker_id, settings=self.settings, progress=lambda step: self.touch())
 
+    def _materialize(self, data: bytes) -> Tuple[bytes, str, Optional[str]]:
+        """The file kind of ``data``; a legacy ``.doc`` is converted to ``.docx`` first -- the only kind this pipeline
+        cannot read as fetched but can still read once converted (see ``ocr_batch.docconv``). Returns
+        ``(data, effective_kind, original_kind)``; ``original_kind`` is ``"doc"`` when a conversion happened, else None."""
+        kind = fileserver.detect_kind_bytes(data)
+        if kind != "doc":
+            return data, kind, None
+        if self.doc_converter is not None:
+            converted = self.doc_converter(data)
+        else:
+            from ocr_batch import docconv
+
+            converted = docconv.convert_doc_to_docx(data, soffice_path=self.settings.soffice_path or None)
+        return converted, "docx", "doc"
+
     def _reacquire(self) -> JobContext:
         """The original again (a later stage needs its bytes and the extracted files are gone). It must be the same document."""
         data, sha = _fetch(self.settings, self.job, self.object_store)
         expected = ((self.result or {}).get("source") or {}).get("sha256")
         if expected and sha != expected:
             raise fileserver.FileServerError("the original changed since it was read", retryable=False)
-        return self._context(data, sha, fileserver.detect_kind_bytes(data))
+        data, file_kind, _original_kind = self._materialize(data)
+        return self._context(data, sha, file_kind)
 
     def _load_result(self) -> Optional[Dict[str, Any]]:
         try:
@@ -202,12 +222,17 @@ class _Run:
             log(f"[{self.worker_id}] duplicate {job_id[-12:]}")
             self.settled = True
             return False
-        file_kind = fileserver.detect_kind_bytes(data)
+        try:
+            data, file_kind, self.original_kind = self._materialize(data)
+        except fileserver.FileServerError as exc:
+            self._mark("ocr", StepResult(S.FAILED, str(exc), retryable=exc.retryable))
+            return False
         if file_kind not in ("pdf", "docx"):
-            self._mark("ocr", StepResult(S.SKIPPED, f"file type '{file_kind}'"))
-            jobs.finish(job_id, "unsupported", sha256=sha, size_bytes=size, detected_kind=file_kind,
-                        seconds=time.monotonic() - self.t0, error=f"file type '{file_kind}' is not read by this pipeline")
-            log(f"[{self.worker_id}] unsupported ({file_kind}) {job_id[-12:]}")
+            reported_kind = self.original_kind or file_kind
+            self._mark("ocr", StepResult(S.SKIPPED, f"file type '{reported_kind}'"))
+            jobs.finish(job_id, "unsupported", sha256=sha, size_bytes=size, detected_kind=reported_kind,
+                        seconds=time.monotonic() - self.t0, error=f"file type '{reported_kind}' is not read by this pipeline")
+            log(f"[{self.worker_id}] unsupported ({reported_kind}) {job_id[-12:]}")
             self.settled = True
             return False
         ctx = self.ctx = self._context(data, sha, file_kind)
@@ -223,13 +248,16 @@ class _Run:
         outcome.result.setdefault("schema", RESULT_SCHEMA)
         outcome.result["job_id"] = job_id
         outcome.result["kind"] = self.kind
-        outcome.result["source"] = {"sha256": sha, "size_bytes": size, "detected_kind": file_kind,
+        outcome.result["source"] = {"sha256": sha, "size_bytes": size, "detected_kind": self.original_kind or file_kind,
                                     "path": self.job["source_path"] if self.job["source_mode"] == "server" else "(local)"}
+        if self.original_kind:  # a legacy .doc, converted to .docx before process_fn ever saw it
+            outcome.result["source"]["converted_from"] = self.original_kind
         outcome.result.setdefault("processing", {})["seconds"] = seconds
         outcome.result["processing"]["worker"] = self.worker_id
         write_json_atomic(self.out_dir / "result.json", outcome.result)
-        jobs.update_fields(job_id, sha256=sha, size_bytes=size, detected_kind=file_kind, pages=outcome.pages, seconds=seconds,
-                           summary_json=json.dumps(outcome.summary, ensure_ascii=False), result_path=f"{self.kind}/{job_dir_name(job_id)}")
+        jobs.update_fields(job_id, sha256=sha, size_bytes=size, detected_kind=self.original_kind or file_kind, pages=outcome.pages,
+                           seconds=seconds, summary_json=json.dumps(outcome.summary, ensure_ascii=False),
+                           result_path=f"{self.kind}/{job_dir_name(job_id)}")
         if outcome.state == "done":
             self._mark("ocr", StepResult(S.DONE))
             self.result = outcome.result
@@ -333,6 +361,7 @@ def run_worker(
     extract_images_fn: Optional[Callable[[JobContext, Dict[str, Any]], StepResult]] = None,
     persister: Any = None,
     object_store: Optional[fileserver.ObjectStore] = None,
+    doc_converter: Optional[Callable[[bytes], bytes]] = None,
 ) -> int:
     """Process jobs of one kind. ``process_fn`` is the OCR stage; ``extract_images_fn`` (IR) cuts the photographs out of the
     original; ``persister`` (default: a ``DbPersister``, created only when auto-persist is switched on) loads results into the
@@ -380,7 +409,7 @@ def run_worker(
             threading.Thread(target=beat, daemon=True).start()
             try:
                 _Run(jobs, settings, kind, worker_id, job, process_fn, extract_images_fn, persister, object_store, log,
-                     touch).execute()
+                     touch, doc_converter).execute()
             except Exception as exc:  # noqa: BLE001 - a bad file must never stop the worker
                 status = jobs.retry_or_fail(job_id, _safe_error(exc), True, settings.max_attempts)
                 log(f"[{worker_id}] error -> {status}: {_safe_error(exc)}")

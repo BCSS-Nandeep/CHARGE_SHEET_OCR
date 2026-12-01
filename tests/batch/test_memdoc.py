@@ -124,8 +124,10 @@ def test_the_whole_ir_extraction_gives_the_same_result_from_memory_as_from_a_fil
         assert from_memory["extraction_status"] != "failed" and from_memory["page_summaries"]
 
 
-def test_the_vendored_charge_sheet_service_reads_from_memory_in_its_own_process(fixtures_dir):
+def test_the_vendored_charge_sheet_service_reads_from_memory_in_its_own_process(fixtures_dir, tmp_path):
     """The vendored snapshot has its own ``app`` package, so it runs in a separate interpreter (as the batch worker does)."""
+    word_path = tmp_path / "cs.docx"
+    _word(word_path)   # a real DOCX built in THIS process (python-docx); the subprocess only reads its bytes
     script = (
         "import json\n"
         "from pathlib import Path\n"
@@ -142,9 +144,13 @@ def test_the_vendored_charge_sheet_service_reads_from_memory_in_its_own_process(
         "s = load_settings({'BATCH_DATA_DIR': 'unused'})\n"
         "ctx = common.JobContext('J', 'cs', {'cctns_fir_num': '1/2019'}, MemoryDoc(data, '.pdf'), 'pdf', 'x', len(data), Path('unused'), 'w', s)\n"
         "out = cs_worker.process_cs(ctx)\n"
-        "word = cs_worker.process_cs(common.JobContext('J2', 'cs', {}, MemoryDoc(b'PK', '.docx'), 'docx', 'x', 2, Path('unused'), 'w', s))\n"
+        f"wdata = Path({str(word_path)!r}).read_bytes()\n"
+        "word = cs_worker.process_cs(common.JobContext('J2', 'cs', {}, MemoryDoc(wdata, '.docx'), 'docx', 'y', len(wdata), Path('unused'), 'w', s))\n"
+        "jpg = cs_worker.process_cs(common.JobContext('J3', 'cs', {}, MemoryDoc(b'\\xff\\xd8\\xff junk', '.jpg'), 'image', 'z', 10, Path('unused'), 'w', s))\n"
         "print(json.dumps({'same': a == b, 'fields': len(b['fields']), 'status': b['extraction_status'], 'check': line,\n"
-        "                  'worker': [out.state, out.pages, sorted(out.result)], 'word': [word.state, word.error]}))\n"
+        "                  'worker': [out.state, out.pages, sorted(out.result)],\n"
+        "                  'word': [word.state, (word.result.get('raw') or {}).get('text', '')],\n"
+        "                  'jpg': [jpg.state, jpg.error]}))\n"
     )
     # exactly how the runner starts a charge-sheet worker: the vendored folder is the working directory (its ``app`` wins),
     # the repository root is on PYTHONPATH (for ``ocr_batch``)
@@ -159,4 +165,5 @@ def test_the_vendored_charge_sheet_service_reads_from_memory_in_its_own_process(
     assert "from memory" in out["check"]
     state, pages, keys = out["worker"]                                   # process_cs ran on the in-memory original
     assert state == "done" and pages >= 1 and {"raw", "ocr", "keys", "validation"} <= set(keys)
-    assert out["word"][0] == "unsupported" and "PDF only" in out["word"][1]  # a Word charge sheet is refused up front, not retried 3 times
+    assert out["word"][0] == "done" and "Ravi Kumar" in out["word"][1]    # a Word charge sheet is now read natively, from memory
+    assert out["jpg"][0] == "unsupported" and "PDF or DOCX only" in out["jpg"][1]   # a truly unreadable kind is still refused up front

@@ -111,6 +111,13 @@ def run(settings: BatchSettings, deep: bool = False, log=print) -> int:
         ok, tail = _run(settings.cs_python, "from app.services.ocr_service import OcrService as O; s=O(); print(s.engine_name(), 'available' if s.is_available() else 'NOT available')", cs_dir)
         add(OK if ok and "NOT" not in tail and "none" not in tail.lower() else FAIL, "OCR engine (PaddleOCR)", tail)
 
+    from ocr_batch import docconv
+
+    soffice = docconv.find_soffice(settings.soffice_path or None)
+    add(OK if soffice else WARN, "LibreOffice (legacy .doc)",
+        soffice or "not found: legacy .doc IR / charge-sheet files will fail at the ocr stage "
+        "(set BATCH_SOFFICE_PATH, or install LibreOffice) -- PDF and DOCX are unaffected")
+
     # machine
     cpus = os.cpu_count() or 1
     ram = total_ram_gb()
