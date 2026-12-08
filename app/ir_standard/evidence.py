@@ -29,6 +29,10 @@ from app.ir_standard.schema import MULTI, SINGLE, FieldSpec, SectionSpec
 TICK, BOX = "☑", "☐"
 _TICK_CHARS = "☑☒✓✔"  # ☑ ☒ ✓ ✔ all mean "checked"
 _BOX_CHARS = "☐□"
+# a printed item marker standing alone on its own line ("a.", "D)", "3."), with nothing else on the line:
+# layout noise (e.g. a lettered sub-item column next to a value column), never a value in itself. A line
+# that also carries real text ("d. Police Station", "c. Mamnoor") is untouched -- only the bare marker is.
+_BARE_MARKER = re.compile(r"^[A-Za-z0-9]{1,2}\s*[.)]\s*$")
 _YES_SUFFIX = re.compile(r"^(?P<label>.*?[^\s:;,\-–(])[\s:;,\-–(]*\b(?:yes|yeas|yess)\b\W*$", re.IGNORECASE)
 _HEADER_MATCH = 0.84
 
@@ -164,7 +168,13 @@ def html_tables_to_markdown(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 def match_field(text: str, fields: Tuple[FieldSpec, ...]) -> Optional[FieldSpec]:
-    """The field a header / row-label cell names: by printed column number "(5)", else by label."""
+    """The field a header / row-label cell names: by printed column number "(5)", else by label.
+
+    A leading printed ordinal ("1. Name", "2) Alias") is stripped before scoring: left in, it survives
+    normalization and costs a short label ("Name", "Age", "Caste") proportionally more of its match ratio
+    than a long one ("Nationality"), so short fields silently fail to match while long ones a few lines
+    later still do -- and the unmatched line then gets glued onto whatever field matched last.
+    """
     t = clean_cell(re.sub(f"[{_TICK_CHARS}{_BOX_CHARS}]", "", text))
     if not t:
         return None
@@ -173,7 +183,7 @@ def match_field(text: str, fields: Tuple[FieldSpec, ...]) -> Optional[FieldSpec]
         for f in fields:
             if f.column_no == int(m.group(1)):
                 return f
-    core = _norm(re.sub(r"\(.*?\)", "", t))
+    core = _norm(re.sub(r"\(.*?\)", "", re.sub(r"^\d{1,2}\s*[.)]\s*", "", t)))
     if len(core) < 3:
         return None
     best: Optional[Tuple[float, FieldSpec]] = None
@@ -630,6 +640,8 @@ class EvidenceIndex:
                 if rest:
                     self._from_label_value(f, rest, f"l{li}")
             elif current is not None:
+                if _BARE_MARKER.match(text):
+                    continue  # just "a." / "3)" on its own: a layout marker, not content -- current stays as is
                 self._from_list_line(current, text, f"l{li}")
             else:
                 self._scan_sentence(li, line)

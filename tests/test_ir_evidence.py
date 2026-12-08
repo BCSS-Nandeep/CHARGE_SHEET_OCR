@@ -466,3 +466,73 @@ def test_notes_shown_to_the_reviewer_include_every_flag_of_a_field():
     note = fields["s03_physical_features.color"].notes
     assert "marked only by" in note and "marks several options" in note
     assert fields["s03_physical_features.color"].review_status.value == "needs_review"
+
+
+# ---------------------------------------------------------------------------
+# a bare enumeration marker ("a.", "3)") standing alone between a label and its value is layout noise,
+# not content, and must not be glued onto the field's text
+# ---------------------------------------------------------------------------
+
+S16 = SECTION_BY_NUMBER[16]
+F16 = {f.key: f for f in S16.fields}
+
+
+def test_a_bare_lettered_marker_between_a_label_and_its_value_is_dropped():
+    # real layout from a scanned Annexure-11 form: a lettered sub-item column sits between the label
+    # and its value with no text of its own ("Police Station" / "d." / "Mamnoor")
+    md = "16.ARREST PARTICULARS\nPolice Station\nd.\nMamnoor\nSub Division\ne.\nWarangal\n"
+    index = EvidenceIndex(S16, md, "pdf_text")
+    assert index.single_text(F16["police_station"]) == "Mamnoor"
+    assert index.single_text(F16["sub_division"]) == "Warangal"
+
+
+def test_a_bare_numbered_marker_between_a_label_and_its_value_is_dropped():
+    md = "16.ARREST PARTICULARS\nInterrogated by\n3)\nA Mahender, Inspector\n"
+    index = EvidenceIndex(S16, md, "pdf_text")
+    assert index.single_text(F16["interrogated_by"]) == "A Mahender, Inspector"
+
+
+def test_several_consecutive_bare_markers_do_not_merge_into_the_value():
+    md = "16.ARREST PARTICULARS\nOthers who can identify\nh.\ni.\nKunsoth Kumar Sub Inspector\n"
+    index = EvidenceIndex(S16, md, "pdf_text")
+    assert index.single_text(F16["others_who_can_identify"]) == "Kunsoth Kumar Sub Inspector"
+
+
+def test_label_and_answer_on_the_same_line_are_unaffected():
+    md = "16.ARREST PARTICULARS\nPolice Station: Alwal PS\n"
+    index = EvidenceIndex(S16, md, "pdf_text")
+    assert index.single_text(F16["police_station"]) == "Alwal PS"
+
+
+def test_label_then_answer_on_the_next_line_with_no_marker_is_unaffected():
+    md = "16.ARREST PARTICULARS\nDist/Unit\nMedchal\n"
+    index = EvidenceIndex(S16, md, "pdf_text")
+    assert index.single_text(F16["district_unit"]) == "Medchal"
+
+
+def test_a_marker_glued_to_real_text_on_the_same_line_is_kept_in_full():
+    # "A. Mahender, Inspector" is not a BARE marker (it carries real text after "A."); only a line that
+    # is nothing but the marker is dropped
+    md = "16.ARREST PARTICULARS\nInterrogated by\nA. Mahender, Inspector\n"
+    index = EvidenceIndex(S16, md, "pdf_text")
+    assert index.single_text(F16["interrogated_by"]) == "A. Mahender, Inspector"
+
+
+def test_a_one_letter_value_with_no_punctuation_is_not_mistaken_for_a_marker():
+    md = "16.ARREST PARTICULARS\nSub Division\nB\n"
+    index = EvidenceIndex(S16, md, "pdf_text")
+    assert index.single_text(F16["sub_division"]) == "B"
+
+
+@pytest.mark.parametrize("marker", ["a.", "A.", "b)", "Z)", "3.", "12.", "9)"])
+def test_bare_marker_pattern_matches_the_marker_alone(marker):
+    from app.ir_standard.evidence import _BARE_MARKER
+
+    assert _BARE_MARKER.match(marker)
+
+
+@pytest.mark.parametrize("not_marker", ["a. Something", "ABC", "A", "3", "35(7)", "a.b.", "a.1"])
+def test_bare_marker_pattern_leaves_real_content_alone(not_marker):
+    from app.ir_standard.evidence import _BARE_MARKER
+
+    assert not _BARE_MARKER.match(not_marker)

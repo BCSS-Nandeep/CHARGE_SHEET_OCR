@@ -109,8 +109,14 @@ def norm_text(text: Any) -> str:
 def name_similarity(a: Any, b: Any) -> float:
     """0..1, tolerant of word order, initials ('S/o'), alias parts after '@', and spacing."""
     def tokens(x: Any) -> List[str]:
-        parts = re.split(r"@|\balias\b", str(x or ""), flags=re.I)
-        return sorted(t for t in norm_text(parts[0]).split() if t not in {"s", "o", "so", "sri", "smt", "mr", "mrs"})
+        full = str(x or "")
+        parts = re.split(r"@|\balias\b", full, flags=re.I)
+        # the split is meant to drop a nickname in "John alias Johnny", keeping the real name before it.
+        # a leaked question-label ("2. Alias ...") leaves only noise before "alias" (no real name there),
+        # so the real name after it would be thrown away; fall back to the whole string in that case.
+        before = norm_text(parts[0])
+        source = parts[0] if re.search(r"[a-z]{2,}", before) else full
+        return sorted(t for t in norm_text(source).split() if t not in {"s", "o", "so", "sri", "smt", "mr", "mrs"})
 
     ta, tb = tokens(a), tokens(b)
     if not ta or not tb:
