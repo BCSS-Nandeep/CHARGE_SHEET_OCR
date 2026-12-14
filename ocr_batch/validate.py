@@ -198,7 +198,12 @@ def cross_check_ir(candidate: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str,
         put("father_name", "not_compared")
 
     ok = lambda k: checks[k]["status"] == "match"  # noqa: E731
-    if ok("cr_no") and ok("police_station") and ok("name"):
+    if checks["father_name"]["status"] == "mismatch":
+        # a wrong-person match with a similar name usually also has a different father/relative name; a confirmed
+        # mismatch here outweighs everything else matching, so it is never "high" or "medium"
+        confidence = "low"
+        flags.append("father_name_differs_from_cctns")
+    elif ok("cr_no") and ok("police_station") and ok("name") and ok("father_name"):
         confidence = "high"
     elif ok("cr_no") and (ok("police_station") or ok("name")):
         confidence = "medium"

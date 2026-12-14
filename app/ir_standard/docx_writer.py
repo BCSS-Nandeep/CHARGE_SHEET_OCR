@@ -50,6 +50,7 @@ REASONS = {
     "invalid_format": "value is not in the expected format",
     "section_not_found": "section not found in the uploaded report",
     "mapping_failed": "section could not be read",
+    "wrong_document_type": "this document does not look like the expected report template at all",
 }
 
 

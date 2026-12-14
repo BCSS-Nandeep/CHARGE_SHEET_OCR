@@ -100,8 +100,10 @@ def test_file_type_is_read_from_the_bytes_not_the_name(tmp_path):
 def test_worker_processes_skips_duplicates_and_unsupported_files(tmp_path):
     s = _settings(tmp_path)
     store = JobStore(s.jobs_db)
-    a, b, c = tmp_path / "a.pdf", tmp_path / "b.pdf", tmp_path / "c.jpg"
-    a.write_bytes(b"%PDF-1.4 same"); b.write_bytes(b"%PDF-1.4 same"); c.write_bytes(b"\xff\xd8\xff junk")
+    a, b, c = tmp_path / "a.pdf", tmp_path / "b.pdf", tmp_path / "c.xlsx"
+    a.write_bytes(b"%PDF-1.4 same"); b.write_bytes(b"%PDF-1.4 same")
+    with zipfile.ZipFile(c, "w") as z:
+        z.writestr("xl/workbook.xml", "<w/>")
     store.add_many([{"job_id": f"local:{n}", "kind": "ir", "source_path": str(p), "source_mode": "local", "meta": {"k": n}}
                     for n, p in (("a", a), ("b", b), ("c", c))])
     seen = []
@@ -168,13 +170,52 @@ def test_a_doc_that_cannot_be_converted_is_failed_not_unsupported_so_it_can_be_r
 def test_a_truly_unreadable_kind_still_ends_as_unsupported_not_failed(tmp_path):
     s = _settings(tmp_path)
     store = JobStore(s.jobs_db)
-    jpg = tmp_path / "a.jpg"
-    jpg.write_bytes(b"\xff\xd8\xff junk")
-    store.add_many([{"job_id": "local:a", "kind": "cs", "source_path": str(jpg), "source_mode": "local"}])
+    xlsx = tmp_path / "a.xlsx"
+    with zipfile.ZipFile(xlsx, "w") as z:
+        z.writestr("xl/workbook.xml", "<w/>")
+    store.add_many([{"job_id": "local:a", "kind": "cs", "source_path": str(xlsx), "source_mode": "local"}])
     run_worker("cs", "cs-test", lambda ctx: None, s, once=True, log=lambda m: None,
               doc_converter=lambda data: (_ for _ in ()).throw(AssertionError("must not be called for a non-.doc file")))
     row = store.rows()[0]
-    assert row["status"] == "unsupported" and row["detected_kind"] == "image"
+    assert row["status"] == "unsupported" and row["detected_kind"] == "other"
+
+
+def test_a_standalone_image_is_converted_to_a_pdf_and_read(tmp_path):
+    """A single photographed/scanned page saved as a plain image (not wrapped in a PDF) reads the same as a PDF
+    once converted -- the same up-front-conversion pattern as a legacy .doc -> .docx, just for images."""
+    import io
+
+    from PIL import Image
+
+    s = _settings(tmp_path)
+    store = JobStore(s.jobs_db)
+    jpg = tmp_path / "a.jpg"
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), color="white").save(buf, format="JPEG")
+    jpg.write_bytes(buf.getvalue())
+    store.add_many([{"job_id": "local:a", "kind": "ir", "source_path": str(jpg), "source_mode": "local"}])
+
+    def fn(ctx):
+        assert ctx.file_kind == "pdf" and ctx.doc.suffix == ".pdf" and ctx.data.startswith(b"%PDF")
+        return Outcome("done", {"processing": {"pipeline": "fake"}}, pages=1, summary={})
+
+    run_worker("ir", "ir-test", fn, s, once=True, log=lambda m: None)
+    done = store.rows(status="done")[0]
+    assert done["detected_kind"] == "image"
+    result = json.loads((s.output_dir / done["result_path"] / "result.json").read_text(encoding="utf-8"))
+    assert result["source"]["detected_kind"] == "image" and result["source"]["converted_from"] == "image"
+
+
+def test_a_corrupt_image_is_failed_not_unsupported_so_it_can_be_retried(tmp_path):
+    s = _settings(tmp_path)
+    store = JobStore(s.jobs_db)
+    jpg = tmp_path / "a.jpg"
+    jpg.write_bytes(b"\xff\xd8\xff junk")  # has the JPEG magic bytes but is not a real, decodable image
+    store.add_many([{"job_id": "local:a", "kind": "ir", "source_path": str(jpg), "source_mode": "local"}])
+    run_worker("ir", "ir-test", lambda ctx: None, s, once=True, log=lambda m: None)
+    row = store.rows()[0]
+    assert row["status"] == "failed"
+    assert "could not convert image to PDF" in (row["error"] or "")
 
 
 def test_a_crashing_file_is_retried_then_failed_without_stopping_the_worker(tmp_path):

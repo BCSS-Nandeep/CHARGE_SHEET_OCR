@@ -123,7 +123,7 @@ class _Run:
         self.failures: Dict[str, Tuple[bool, str]] = {}  # stage -> (retryable, reason) for the stages that failed in THIS run
         self.ctx: Optional[JobContext] = None
         self.result: Optional[Dict[str, Any]] = None
-        self.original_kind: Optional[str] = None  # set when the fetched bytes were a legacy .doc converted to .docx
+        self.original_kind: Optional[str] = None  # set when the fetched bytes were a legacy .doc or a standalone image, converted before reading
         self.required: Tuple[str, ...] = S.required_stages(kind, settings, job["source_mode"])
         self.settled = False  # True once the job's final status was written by a terminal branch (duplicate / unsupported / failed OCR)
         self.t0 = time.monotonic()
@@ -171,10 +171,15 @@ class _Run:
             worker=self.worker_id, settings=self.settings, progress=lambda step: self.touch())
 
     def _materialize(self, data: bytes) -> Tuple[bytes, str, Optional[str]]:
-        """The file kind of ``data``; a legacy ``.doc`` is converted to ``.docx`` first -- the only kind this pipeline
-        cannot read as fetched but can still read once converted (see ``ocr_batch.docconv``). Returns
-        ``(data, effective_kind, original_kind)``; ``original_kind`` is ``"doc"`` when a conversion happened, else None."""
+        """The file kind of ``data``; a legacy ``.doc`` is converted to ``.docx`` first, and a standalone scanned-page
+        image is converted to a one-page PDF first -- the kinds this pipeline cannot read as fetched but can still
+        read once converted (see ``ocr_batch.docconv`` / ``ocr_batch.imgconv``). Returns ``(data, effective_kind,
+        original_kind)``; ``original_kind`` is ``"doc"`` / ``"image"`` when a conversion happened, else None."""
         kind = fileserver.detect_kind_bytes(data)
+        if kind == "image":
+            from ocr_batch import imgconv
+
+            return imgconv.convert_image_to_pdf(data), "pdf", "image"
         if kind != "doc":
             return data, kind, None
         if self.doc_converter is not None:

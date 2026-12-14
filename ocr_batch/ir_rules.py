@@ -232,6 +232,18 @@ def rule_map_markdown(
         raw[spec.key] = read_section(spec, index)
 
     result = build_standard(raw, not_found=not_found, indexes=indexes)
+    total_numbered = sum(1 for s in SECTIONS if s.number)
+    found_numbered = sum(1 for s in SECTIONS if s.number and s.key in chunks)
+    if found_numbered <= 2:
+        # almost none of the 32 template sections matched: this is very likely a different document type filed
+        # under 'interrogation/INTERROGATION_REPORT' by mistake (a court surrender form, a notice of appearance, ...),
+        # not an ordinary extraction failure on a real Annexure-11 report -- make that visibly distinct from a
+        # genuine low-confidence empty result instead of letting it look like one
+        result["review_flags"].append(
+            {"section": None, "path": None, "code": "wrong_document_type",
+             "detail": f"only {found_numbered} of {total_numbered} template sections were found; this document "
+                       "likely is not an Annexure-11 Interrogation Report"}
+        )
     if narrative and not (raw.get("s00_narrative") or {}).get("part1_facts"):
         result["review_flags"].append(
             {"section": "s00_narrative", "path": "s00_narrative.part1_facts", "code": "missing_required",

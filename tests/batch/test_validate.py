@@ -68,6 +68,30 @@ def test_cross_check_confidence_levels():
     assert V.cross_check_ir(ok, {})["confidence"] == "low"  # no CCTNS values: cannot be confirmed
 
 
+def test_father_name_mismatch_forces_low_confidence():
+    """A wrong-person match with a similar name usually also has a different father/relative name: a confirmed
+    father_name mismatch must outweigh everything else matching, not be silently ignored by the confidence formula."""
+    meta = {"cctns_fir_num": "742/2025", "cctns_ps_name": "Alwal", "cctns_person_name": "Ravi Kumar",
+            "cctns_relative_name": "Suresh"}
+    same_name_different_father = {"Cr_No": "742/2025", "Police_Station": "Alwal PS", "Name_of_Accused": "Ravi Kumar",
+                                   "Father_Name": "Someone Else Entirely"}
+    r = V.cross_check_ir(same_name_different_father, meta)
+    assert r["confidence"] == "low"
+    assert r["checks"]["father_name"]["status"] == "mismatch"
+    assert "father_name_differs_from_cctns" in r["flags"]
+
+
+def test_high_confidence_requires_father_name_to_also_match():
+    """"high" means every comparable field agrees, including father_name -- it is not granted just because
+    father_name was never compared (e.g. CCTNS has no relative_name on file)."""
+    meta_no_relative = {"cctns_fir_num": "742/2025", "cctns_ps_name": "Alwal", "cctns_person_name": "Ravi Kumar"}
+    candidate = {"Cr_No": "742/2025", "Police_Station": "Alwal PS", "Name_of_Accused": "Ravi Kumar",
+                 "Father_Name": "Suresh"}
+    r = V.cross_check_ir(candidate, meta_no_relative)
+    assert r["checks"]["father_name"]["status"] == "not_compared"
+    assert r["confidence"] == "medium"  # cr_no + police_station + name all agree, but father_name was never confirmed
+
+
 def test_chargesheet_values_found_in_text():
     text = "Cr. No.   742 / 2025   Charge sheet No. 329/2025"
     found = V.text_contains_values(text, {"fir_num": "742/2025", "chargesheet_no": "329/2025", "court_case_num": "SC 55/2026"})

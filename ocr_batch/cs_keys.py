@@ -28,6 +28,15 @@ def _field(fields: List[Dict[str, Any]], *names: str) -> Optional[str]:
     return None
 
 
+def _date_field(fields: List[Dict[str, Any]], *names: str) -> Optional[str]:
+    """Like ``_field``, but for a date-labelled field: some source forms carry a broken template placeholder
+    ("-= Error =-") printed right where the date should be -- it is genuinely on the page, not an OCR error, so
+    ``_field`` returns it as-is. Only a value that actually looks like a date is accepted; anything else is treated
+    as not found, so the text-scan fallback below gets a chance instead of a placeholder being stored as a date."""
+    v = _field(fields, *names)
+    return v if v and re.search(_DATE, v) else None
+
+
 def _clean(v: Optional[str]) -> Optional[str]:
     if v is None:
         return None
@@ -44,7 +53,7 @@ def extract_keys(fields: List[Dict[str, Any]], text: str) -> Dict[str, Any]:
         "year": _field(fields, "Year"),
         "fir_date": _field(fields, "Dated", "FIR Date", "Date of FIR"),
         "chargesheet_no": _field(fields, "Charge sheet No.", "Chargesheet No", "Final Report No"),
-        "chargesheet_date": _field(fields, "Date", "Charge sheet Date", "Chargesheet Date"),
+        "chargesheet_date": _date_field(fields, "Date", "Charge sheet Date", "Chargesheet Date"),
         "sections": _field(fields, "Act/Sections", "Acts and Sections", "Act & Sections", "Sections"),
     }
     sources = {k: "field" for k, v in keys.items() if v}

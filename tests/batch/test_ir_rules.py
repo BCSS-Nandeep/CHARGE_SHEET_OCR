@@ -76,3 +76,21 @@ def test_text_that_is_not_in_the_report_is_removed_by_the_validator(tmp_path):
     for key, value in std["sections"]["s01_individual_particulars"].items():
         if isinstance(value, str):
             assert value.lower() in md.lower(), key
+
+
+def test_a_document_that_is_not_an_interrogation_report_is_flagged_not_silently_emptied():
+    """A different form filed under the same attachment category (an arrest/court surrender form, a notice of
+    appearance, ...) matches almost none of the 32 template sections. That must be visibly distinct from an
+    ordinary low-confidence empty result on a real IR-54 report, not indistinguishable from one."""
+    md = ("ARREST/COURT SURRENDER FORM\n\nPolice Station: Alwal PS\nFIR No.: 166/2025\n"
+          "Alphanumeric Code of the accused: ABC123\n")
+    std = rule_map_markdown(md)
+    flags = [f for f in std["review_flags"] if f["code"] == "wrong_document_type"]
+    assert len(flags) == 1
+    assert "0 of" in flags[0]["detail"]
+
+
+def test_a_normal_report_is_never_flagged_as_the_wrong_document_type(tmp_path):
+    md = docx_to_markdown(_report(tmp_path / "ir.docx"))
+    std = rule_map_markdown(md)
+    assert not [f for f in std["review_flags"] if f["code"] == "wrong_document_type"]

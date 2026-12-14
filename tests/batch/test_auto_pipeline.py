@@ -349,8 +349,8 @@ def test_identical_bytes_under_another_id_are_a_duplicate_and_not_loaded_twice(t
     assert len(p.ocr_calls) == 1
 
 
-def test_a_file_that_is_not_pdf_or_word_is_unsupported(tmp_path):
-    p = Pipeline(tmp_path, minio=FakeMinio({IR_KEY: b"\xff\xd8\xff\xe0 a photo, not a report"}))
+def test_a_file_that_is_not_pdf_word_or_image_is_unsupported(tmp_path):
+    p = Pipeline(tmp_path, minio=FakeMinio({IR_KEY: b"not a format this pipeline reads at all"}))
     p.add()
     p.run()
     assert p.row()["status"] == "unsupported" and p.ocr_calls == [] and p.persister.calls == []

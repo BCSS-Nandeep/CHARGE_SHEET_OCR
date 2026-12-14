@@ -38,3 +38,20 @@ def test_nothing_is_invented_when_the_page_does_not_print_a_key():
 def test_bare_number_is_completed_with_the_printed_year():
     out = extract_keys([{"label": "Cr No", "value": "88"}, {"label": "Year", "value": "2024"}], "")
     assert out["keys"]["cr_no"] == "88/2024"
+
+
+def test_a_broken_template_placeholder_printed_on_the_source_form_is_not_stored_as_a_date():
+    """Some source forms genuinely print a broken template placeholder ("-= Error =-") right where the charge
+    sheet date belongs -- it is on the page, not an OCR mistake, so the labelled field really does say that. It
+    must not be accepted as a date value."""
+    fields = [{"label": "Date", "value": "-= Error =-"}, {"label": "Cr. No.", "value": "109/2026"}]
+    out = extract_keys(fields, "Dated 27-04-2026")
+    assert "chargesheet_date" not in out["keys"]
+    assert out["keys"]["cr_no"] == "109/2026"
+
+
+def test_a_broken_placeholder_still_allows_the_text_scan_fallback_to_find_a_real_date():
+    fields = [{"label": "Date", "value": "-= Error =-"}]
+    out = extract_keys(fields, "Charge Sheet Date: 18-12-2021")
+    assert out["keys"]["chargesheet_date"] == "18-12-2021"
+    assert out["sources"]["chargesheet_date"] == "text"
