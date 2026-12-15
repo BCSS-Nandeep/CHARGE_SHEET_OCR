@@ -251,3 +251,42 @@ Measured after the change (`scripts/evaluate.py --ocr`, ground-truth files uncha
 `known_gaps` entries that no longer apply): every expected value found — case values 72/72, names 63/63,
 act + section 16/16, OCR reference lines 30/30; 68/72 case values are in a labelled form field, the other 4
 are court names / jurisdiction printed without a label above the narrative. Variant bench: 75/75.
+
+## 11. Production `ocr_batch` QA — random 20 IR + 20 CS (2026-12-14)
+
+Two independent random samples from the live waiting backlog on `dopams-gpu` (commit `c41c975` for the
+second run). Each run wrote production rows, measured, then deleted exactly those rows so the same
+`media_id`s return to "waiting". Raw OCR text quality stayed good on both samples; defects remain in
+mapping / confidence / backlog composition.
+
+### 11.1 Fixes shipped in `c41c975` (from run 1 findings)
+
+| # | Gap | Fix |
+|---|---|---|
+| 1 | CS `chargesheet_date` stored source-form placeholder `-= Error =-` | `ocr_batch/cs_keys.py` — `_date_field` accepts only date-shaped values; text-scan fallback can still find a real date |
+| 2 | Standalone JPEG/PNG IR uploads marked `unsupported` (~15% of run 1) | `ocr_batch/imgconv.py` + `common._materialize` — image → one-page PDF (same pattern as `.doc`→`.docx`) |
+| 3 | `father_name` mismatch ignored by confidence | `ocr_batch/validate.py` — mismatch forces `low` + `father_name_differs_from_cctns`; `high` requires father_name match |
+| 4 | Wrong document type looked like ordinary empty IR | `ocr_batch/ir_rules.py` — ≤2 of 32 template sections → `wrong_document_type` flag |
+
+### 11.2 Run 1 vs run 2 (same method, fresh random docs)
+
+| Metric | Run 1 (pre-fix) | Run 2 (post-`c41c975`) |
+|---|---|---|
+| IR status | 17 done, **3 unsupported** (images) | 19 done, **1 failed** (image converted, no usable text) |
+| IR validation confidence | low 11 / medium 4 / high 2 | low 16 / medium 2 / high 1 |
+| IR heavy review flags (≥25) | 10 / 17 | 16 / 19 |
+| IR `wrong_document_type` | n/a (not flagged yet) | **6 / 19** |
+| IR OCR engine confidence (where present) | avg ~0.97 | avg ~0.94 (min 0.79) |
+| CS status | 20 done | 20 done |
+| CS `-= Error =-` as `chargesheet_date` | **3–4 / 20** | **0 / 20** |
+| CS FIR found in text | 18 / 20 | 19 / 20 |
+| CS all CCTNS values found | 17 / 20 | 14 / 20 |
+
+### 11.3 Still open after both samples
+
+- **Backlog composition (IR):** majority of random IRs still match almost none of the Annexure-11 template (heavy flags / `wrong_document_type`). Mapping fixes cannot fix wrong-tagged source media.
+- **CS key-value over-capture:** `police_station` / `chargesheet_date` sometimes absorb multi-sentence blocks (date-shape check stops pure placeholders, not long strings that contain a date substring).
+- **CS `overall_confidence` null** on most newer (V2) records — observability gap, not fixed.
+- **Value-before-label parser shift** — still deferred (needs lookback/buffering rewrite).
+- **Father-name confidence fix** was not re-exercised by a mismatch in run 2 (3/3 compared father_names matched); unit tests cover the formula.
+- **MinIO upload key has no delete:** any photo object uploaded during QA cannot be removed with the write credentials (orphans unlinked from DB after revoke).
