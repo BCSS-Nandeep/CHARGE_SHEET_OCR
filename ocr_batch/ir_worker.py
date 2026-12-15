@@ -56,7 +56,7 @@ def _get_extractor():
 def process_ir(ctx):
     from ocr_batch import irmap, validate
     from ocr_batch.common import Outcome
-    from ocr_batch.ir_rules import rule_map_markdown
+    from ocr_batch.ir_rules import is_wrong_document, rule_map_markdown, wrong_document_gate
 
     settings = ctx.settings
     warnings = []
@@ -104,15 +104,35 @@ def process_ir(ctx):
                                pages=pages, error="no usable text could be read", summary={"status": "failed"})
             standard = rule_map_markdown(raw_text, "pdf_text", ctx.progress)
 
+    # Hard gate: also cover the VLM path, which may not have run the rule reader's section check.
+    gate = wrong_document_gate(raw_text)
+    if gate and not is_wrong_document(standard):
+        standard.setdefault("review_flags", []).append(gate)
+
+    gated = is_wrong_document(standard) or gate is not None
     mapped = irmap.to_ir54(standard, ctx.meta)
     check = validate.cross_check_ir(mapped["ocr_values"], ctx.meta)  # what the REPORT says, against CCTNS
     n_own, n_all = irmap.fields_filled(mapped)
 
-    flag_codes = sorted({f["code"] for f in standard.get("review_flags", [])})
+    flag_codes = sorted({f["code"] for f in standard.get("review_flags", []) if isinstance(f, dict) and f.get("code")})
+    if gated:
+        # Do not treat this as a successful IR extraction: force low confidence and a clear processing gate so
+        # load_ir skips IR-54 fills and image stages can no-op. A report row is still written so the media_id
+        # is not re-queued forever as "waiting".
+        check["confidence"] = "low"
+        if "wrong_document_type" not in check.get("flags", []):
+            check.setdefault("flags", []).append("wrong_document_type")
+        if "wrong_document_type" not in flag_codes:
+            flag_codes.append("wrong_document_type")
+            flag_codes.sort()
+        ocr_status = "rejected_wrong_document_type"
+        n_own = 0  # nothing from this file should be counted as filled IR-54 columns
+
     result = {
         "meta": ctx.meta,
         "processing": {"pipeline": pipeline, "status": ocr_status, "pages": pages, "warnings": warnings,
-                       "reader": standard.get("reader", "vlm"), "evidence": "docx_native" if ctx.file_kind == "docx" else "pdf_text"},
+                       "reader": standard.get("reader", "vlm"), "evidence": "docx_native" if ctx.file_kind == "docx" else "pdf_text",
+                       **({"gate": "wrong_document_type"} if gated else {})},
         "raw": {"text": raw_text, "lines": raw_doc},
         "ocr": {"payload": payload},
         "standard_ir": standard,
@@ -123,7 +143,8 @@ def process_ir(ctx):
         "images": {"total_found": 0, "unreadable": 0, "saved": [], "dir": "images"},
     }
     summary = {"status": ocr_status, "confidence": check["confidence"], "columns_filled": n_own,
-               "images": 0, "flags": len(standard.get("review_flags", []))}
+               "images": 0, "flags": len(standard.get("review_flags", [])),
+               **({"gate": "wrong_document_type"} if gated else {})}
     return Outcome("done", result, pages=pages, summary=summary)
 
 
@@ -151,6 +172,12 @@ def extract_images_ir(ctx, result):
     """Stage ``images_extract``: cut the person photographs (faces only) out of the in-memory original into ``<result>/images/``.
     Updates ``result["images"]``; the loop writes ``result.json`` again."""
     from ocr_batch.stages import DONE, FAILED, StepResult
+
+    if (result.get("processing") or {}).get("gate") == "wrong_document_type":
+        # gated non-IR: do not spend time cropping faces from a surrender form / notice / etc.
+        result["images"] = {"total_found": 0, "unreadable": 0, "saved": [], "dir": "images",
+                            "skipped": "wrong_document_type"}
+        return StepResult(DONE, data={"images": 0, "skipped": "wrong_document_type"})
 
     images_dir = ctx.out_dir / "images"
     try:

@@ -94,3 +94,13 @@ def test_a_normal_report_is_never_flagged_as_the_wrong_document_type(tmp_path):
     md = docx_to_markdown(_report(tmp_path / "ir.docx"))
     std = rule_map_markdown(md)
     assert not [f for f in std["review_flags"] if f["code"] == "wrong_document_type"]
+
+
+def test_wrong_document_gate_helper_matches_the_rule_reader():
+    from ocr_batch.ir_rules import is_wrong_document, wrong_document_gate
+
+    other = "ARREST/COURT SURRENDER FORM\n\nPolice Station: Alwal PS\nFIR No.: 166/2025\n"
+    gate = wrong_document_gate(other)
+    assert gate is not None and gate["code"] == "wrong_document_type"
+    assert is_wrong_document({"review_flags": [gate]})
+    assert is_wrong_document(["wrong_document_type"])

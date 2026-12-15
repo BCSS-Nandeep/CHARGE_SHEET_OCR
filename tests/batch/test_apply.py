@@ -88,6 +88,26 @@ def _one(conn, sql, args=()):
     return cur.fetchone()
 
 
+def test_wrong_document_type_gate_records_a_report_but_never_fills_ir54(conn):
+    """A non-IR form tagged as interrogation report must not write accused fields; it only leaves a gated report row
+    so the same media_id is not re-queued as waiting."""
+    _add_row(conn, **{"Mobile_No": "", "Father_Name": ""})
+    res = _result()
+    res["processing"]["gate"] = "wrong_document_type"
+    res["validation"]["review_flags"] = ["wrong_document_type"]
+    res["validation"]["confidence"] = "high"  # even if a cross-check looked good, the gate wins
+    out = A.load_ir(conn, res)
+    assert out["status"] == "loaded" and out["action"] == "rejected_wrong_document_type"
+    assert out["filled_columns"] == []
+    mobile, father = _one(conn, 'SELECT "Mobile_No","Father_Name" FROM ir_db.ir_54_data')
+    assert mobile in (None, "") and father in (None, "")  # untouched placeholders
+    assert _one(conn, 'SELECT count(*) FROM ir_db."Ir_54_OcrFillAudit"')[0] == 0
+    assert _one(conn, 'SELECT count(*) FROM ir_db."Ir_54_FamilyMembers"')[0] == 0
+    assert _one(conn, 'SELECT ir54_action, confidence FROM ir_db."Ir_54_OcrReports"') == ("rejected_wrong_document_type", "low")
+    # and the media is no longer "waiting"
+    assert A.load_ir(conn, res)["status"] == "already_loaded"
+
+
 def test_existing_row_is_filled_only_where_empty_and_nothing_else_changes(conn):
     _add_row(conn, **{"Father_Name": "Suresh", "Mobile_No": "", "Aadhar_No": "nan", "DOB_Age": "45", "Nationality": "Indian"})
     out = A.load_ir(conn, _result())

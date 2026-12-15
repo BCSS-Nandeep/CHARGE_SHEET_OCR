@@ -143,43 +143,54 @@ def load_ir(conn, result: Dict[str, Any], insert_new: bool = False) -> Dict[str,
         conn.rollback()
         return {"status": "already_loaded"}
 
-    main_types = table_types(cur, "ir_db", "ir_54_data")
-    cr_key = V.fir_key(meta.get("cctns_fir_num")) or V.fir_key((ir54.get("ocr_values") or {}).get("Cr_No"))
-    rows = P.fetch_rows(cur, cr_key, with_ctid=True) if cr_key else []
-    d = P.decide(result, rows, list(main_types), include_row=True)
-    action = d["action"]
-    row = d.pop("_row", None)
+    # Hard IR gate: a non-Annexure-11 document tagged as interrogation report. Record provenance only —
+    # never fill ir_54_data / child tables from it (that would write wrong-form text into accused fields).
+    from ocr_batch.ir_rules import is_wrong_document
+
+    gated = ((result.get("processing") or {}).get("gate") == "wrong_document_type"
+             or is_wrong_document(std)
+             or is_wrong_document((result.get("validation") or {}).get("review_flags")))
 
     target: Optional[Dict[str, Any]] = None   # the IR-54 row this report belongs to
     filled: List[str] = []
-    if row is not None:                        # exactly one existing row
-        target = {h: row.get(h) for h in P.HEADER_FOR_TARGET}
-        cols = [c for c in d.get("fills", {}) if c in main_types]   # a column the schema update has not added yet is skipped
-        if cols:
-            # lock the row ONCE and test every candidate column for emptiness under that lock, then update them in ONE statement
-            # (every UPDATE gives a row a new physical address, so the row cannot be re-addressed column by column).
-            probe = ", ".join(f'{empty_cond(c, main_types[c])} AS "e{i}", "{c}"::text AS "v{i}"' for i, c in enumerate(cols))
-            cur.execute(f"SELECT {probe} FROM ir_db.ir_54_data WHERE ctid = %s::tid FOR UPDATE", (row["_ctid"],))
-            locked = cur.fetchone()
-            if locked is None:                 # the row was changed by someone between reading and locking: write nothing to it
-                action = "row_changed_skipped"
-            else:
-                to_fill = [(c, locked[2 * i + 1], d["fills"][c]) for i, c in enumerate(cols) if locked[2 * i]]
-                if to_fill:
-                    sets = ", ".join(f'"{c}" = %s' for c, _o, _n in to_fill)
-                    cur.execute(f"UPDATE ir_db.ir_54_data SET {sets} WHERE ctid = %s::tid", [n for _c, _o, n in to_fill] + [row["_ctid"]])
-                    for col, old, new in to_fill:
-                        filled.append(col)
-                        cur.execute(f"INSERT INTO {AUDIT} (report_id, target_table, target_row, column_name, old_value, new_value, source) "
-                                    "VALUES (NULL, 'ir_db.ir_54_data', %s, %s, %s, %s, %s)",
-                                    (json.dumps(target, default=str), col, old, str(new), f"{ACTOR}:{media_id}"))
-    elif action == "stage_new" and insert_new:
-        prop, _extra = P.proposal_of(result)
-        values = {**(ir54.get("main") or {}), **{k: v for k, v in prop.items() if k not in (ir54.get("main") or {})}}
-        values.update({"created_by": ACTOR, "created_at": datetime.datetime.now()})
-        _insert(cur, "ir_db.ir_54_data", values, main_types)
-        target = {h: values.get(h) for h in P.HEADER_FOR_TARGET}
-        action = "inserted_new"
+    if gated:
+        action = "rejected_wrong_document_type"
+    else:
+        main_types = table_types(cur, "ir_db", "ir_54_data")
+        cr_key = V.fir_key(meta.get("cctns_fir_num")) or V.fir_key((ir54.get("ocr_values") or {}).get("Cr_No"))
+        rows = P.fetch_rows(cur, cr_key, with_ctid=True) if cr_key else []
+        d = P.decide(result, rows, list(main_types), include_row=True)
+        action = d["action"]
+        row = d.pop("_row", None)
+
+        if row is not None:                        # exactly one existing row
+            target = {h: row.get(h) for h in P.HEADER_FOR_TARGET}
+            cols = [c for c in d.get("fills", {}) if c in main_types]   # a column the schema update has not added yet is skipped
+            if cols:
+                # lock the row ONCE and test every candidate column for emptiness under that lock, then update them in ONE statement
+                # (every UPDATE gives a row a new physical address, so the row cannot be re-addressed column by column).
+                probe = ", ".join(f'{empty_cond(c, main_types[c])} AS "e{i}", "{c}"::text AS "v{i}"' for i, c in enumerate(cols))
+                cur.execute(f"SELECT {probe} FROM ir_db.ir_54_data WHERE ctid = %s::tid FOR UPDATE", (row["_ctid"],))
+                locked = cur.fetchone()
+                if locked is None:                 # the row was changed by someone between reading and locking: write nothing to it
+                    action = "row_changed_skipped"
+                else:
+                    to_fill = [(c, locked[2 * i + 1], d["fills"][c]) for i, c in enumerate(cols) if locked[2 * i]]
+                    if to_fill:
+                        sets = ", ".join(f'"{c}" = %s' for c, _o, _n in to_fill)
+                        cur.execute(f"UPDATE ir_db.ir_54_data SET {sets} WHERE ctid = %s::tid", [n for _c, _o, n in to_fill] + [row["_ctid"]])
+                        for col, old, new in to_fill:
+                            filled.append(col)
+                            cur.execute(f"INSERT INTO {AUDIT} (report_id, target_table, target_row, column_name, old_value, new_value, source) "
+                                        "VALUES (NULL, 'ir_db.ir_54_data', %s, %s, %s, %s, %s)",
+                                        (json.dumps(target, default=str), col, old, str(new), f"{ACTOR}:{media_id}"))
+        elif action == "stage_new" and insert_new:
+            prop, _extra = P.proposal_of(result)
+            values = {**(ir54.get("main") or {}), **{k: v for k, v in prop.items() if k not in (ir54.get("main") or {})}}
+            values.update({"created_by": ACTOR, "created_at": datetime.datetime.now()})
+            _insert(cur, "ir_db.ir_54_data", values, main_types)
+            target = {h: values.get(h) for h in P.HEADER_FOR_TARGET}
+            action = "inserted_new"
 
     # the report itself
     cur.execute(
@@ -190,16 +201,17 @@ def load_ir(conn, result: Dict[str, Any], insert_new: bool = False) -> Dict[str,
         (media_id, sha, meta.get("report_id"), meta.get("crime_id"), meta.get("person_id"),
          (target or {}).get("IR_of_Accused"), (target or {}).get("District_Commissionerate"), (target or {}).get("Police_Station"),
          (target or {}).get("Cr_No"), (target or {}).get("Name_of_Accused"),
-         (result.get("validation") or {}).get("confidence"), action,
+         ("low" if gated else (result.get("validation") or {}).get("confidence")), action,
          json.dumps((result.get("validation") or {}).get("checks")), json.dumps((result.get("validation") or {}).get("review_flags")),
-         json.dumps(std), (result.get("raw") or {}).get("text"), (result.get("processing") or {}).get("pipeline")))
+         json.dumps(std), (result.get("raw") or {}).get("text"),
+         (result.get("processing") or {}).get("pipeline") or ("ir_gate_wrong_document_type" if gated else None)))
     report_id = cur.fetchone()[0]
     if filled:
         cur.execute(f"UPDATE {AUDIT} SET report_id = %s WHERE report_id IS NULL AND source = %s", (report_id, f"{ACTOR}:{media_id}"))
 
-    # child tables: only when that IR has none of that kind yet
+    # child tables: only when that IR has none of that kind yet (never for gated non-IR docs)
     added: Dict[str, int] = {}
-    if target is not None and std:
+    if (not gated) and target is not None and std:
         kc, kargs = _key_cond(target)
         child_sets: Dict[str, List[Dict[str, Any]]] = dict(T.child_rows(std))
         ch = ir54.get("children") or {}

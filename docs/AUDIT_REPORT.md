@@ -297,3 +297,10 @@ mapping / confidence / backlog composition.
 `ocr_batch/cs_keys.py` now rejects short-key values that are clearly glued form rows (overlong, >6-word
 PS/district, next-field label bleed, multi-sentence prose) and keeps only a clean / leading date for date
 fields. Text-scan fallback can still recover a short answer when one is printed elsewhere.
+
+### 11.5 IR hard gate for non-Annexure-11 docs
+
+When ≤2 of 32 template sections match, the IR worker sets `processing.gate=wrong_document_type` (also covers
+the VLM path). `load_ir` then records `ir54_action=rejected_wrong_document_type` with confidence `low` and
+**does not** fill `ir_54_data` / child tables; image extract is skipped. The `Ir_54_OcrReports` row still lands
+so the media_id is not re-queued as waiting.

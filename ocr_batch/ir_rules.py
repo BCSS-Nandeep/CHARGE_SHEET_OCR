@@ -209,6 +209,51 @@ def read_section(spec: SectionSpec, index: EvidenceIndex) -> Dict[str, Any]:
     return out
 
 
+# Gate: fewer than this many of the 32 numbered Annexure-11 sections → treat as a non-IR document.
+WRONG_DOCUMENT_SECTION_MAX = 2
+
+
+def count_numbered_sections_found(text: str) -> Tuple[int, int]:
+    """How many numbered Annexure-11 sections ``split_sections`` finds in ``text``, and how many exist in total."""
+    chunks, _ = split_sections(html_tables_to_markdown(text or ""))
+    total = sum(1 for s in SECTIONS if s.number)
+    found = sum(1 for s in SECTIONS if s.number and s.key in chunks)
+    return found, total
+
+
+def wrong_document_gate(text: str) -> Optional[Dict[str, Any]]:
+    """Return a ``wrong_document_type`` flag dict when ``text`` does not look like an Annexure-11 IR; else None.
+
+    Used both inside the rule reader and as a hard gate in the IR worker (so a VLM-mapped result is gated the same way).
+    """
+    found, total = count_numbered_sections_found(text)
+    if found > WRONG_DOCUMENT_SECTION_MAX:
+        return None
+    return {
+        "section": None,
+        "path": None,
+        "code": "wrong_document_type",
+        "detail": (f"only {found} of {total} template sections were found; this document "
+                   "likely is not an Annexure-11 Interrogation Report"),
+        "found_numbered": found,
+        "total_numbered": total,
+    }
+
+
+def is_wrong_document(standard_or_flags: Any) -> bool:
+    """True when a standard_ir object (or a flat review_flags list of codes/dicts) carries ``wrong_document_type``."""
+    if isinstance(standard_or_flags, dict):
+        flags = standard_or_flags.get("review_flags") or []
+    else:
+        flags = standard_or_flags or []
+    for f in flags:
+        if f == "wrong_document_type":
+            return True
+        if isinstance(f, dict) and f.get("code") == "wrong_document_type":
+            return True
+    return False
+
+
 def rule_map_markdown(
     markdown: str,
     evidence_source: str = "docx_native",
@@ -232,18 +277,13 @@ def rule_map_markdown(
         raw[spec.key] = read_section(spec, index)
 
     result = build_standard(raw, not_found=not_found, indexes=indexes)
-    total_numbered = sum(1 for s in SECTIONS if s.number)
-    found_numbered = sum(1 for s in SECTIONS if s.number and s.key in chunks)
-    if found_numbered <= 2:
+    gate = wrong_document_gate(markdown)
+    if gate:
         # almost none of the 32 template sections matched: this is very likely a different document type filed
         # under 'interrogation/INTERROGATION_REPORT' by mistake (a court surrender form, a notice of appearance, ...),
         # not an ordinary extraction failure on a real Annexure-11 report -- make that visibly distinct from a
         # genuine low-confidence empty result instead of letting it look like one
-        result["review_flags"].append(
-            {"section": None, "path": None, "code": "wrong_document_type",
-             "detail": f"only {found_numbered} of {total_numbered} template sections were found; this document "
-                       "likely is not an Annexure-11 Interrogation Report"}
-        )
+        result["review_flags"].append(gate)
     if narrative and not (raw.get("s00_narrative") or {}).get("part1_facts"):
         result["review_flags"].append(
             {"section": "s00_narrative", "path": "s00_narrative.part1_facts", "code": "missing_required",
