@@ -21,6 +21,7 @@ class HealthResponse(BaseModel):
     ocr_available: bool
     ocr_engine: str = "none"
     ocr_error: Optional[str] = None
+    ocr_mode: str = "local"  # local | remote
     ppstructure_available: bool = False
     docling_available: bool = False
     vl_available: bool = False

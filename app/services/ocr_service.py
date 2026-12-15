@@ -61,6 +61,48 @@ class OcrResult:
         return sum(line.confidence for line in self.lines) / len(self.lines)
 
 
+def ocr_result_from_remote_json(payload: dict) -> OcrResult:
+    """Map gpu_ocr ``/v1/ocr/recognize`` JSON onto ``OcrResult``."""
+    lines: List[OcrLine] = []
+    for item in payload.get("lines") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        bbox_raw = item.get("bbox") or [0, 0, 0, 0]
+        try:
+            bbox = tuple(float(v) for v in bbox_raw[:4])  # type: ignore[misc]
+            if len(bbox) != 4:
+                bbox = (0.0, 0.0, 0.0, 0.0)
+        except (TypeError, ValueError):
+            bbox = (0.0, 0.0, 0.0, 0.0)
+        poly = None
+        poly_raw = item.get("poly")
+        if isinstance(poly_raw, list) and len(poly_raw) == 4:
+            try:
+                poly = [(float(p[0]), float(p[1])) for p in poly_raw]
+            except (TypeError, ValueError, IndexError):
+                poly = None
+        try:
+            conf = float(item.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        lines.append(OcrLine(text=text, confidence=conf, bbox=bbox, poly=poly))  # type: ignore[arg-type]
+    langs = payload.get("langs_used") or []
+    if not isinstance(langs, list):
+        langs = []
+    return OcrResult(
+        engine=str(payload.get("engine") or "remote"),
+        lines=lines,
+        image_width=int(payload.get("image_width") or 0),
+        image_height=int(payload.get("image_height") or 0),
+        error=(str(payload["error"]) if payload.get("error") else None),
+        langs_used=[str(x) for x in langs],
+        likely_handwriting=bool(payload.get("likely_handwriting")),
+    )
+
+
 def paddleocr_available() -> bool:
     """Importable without importing (importing paddle takes seconds)."""
     return (
@@ -86,19 +128,29 @@ def tesseract_available() -> bool:
 
 
 class OcrService:
-    """Offline OCR wrapper: prefers PaddleOCR, falls back to local Tesseract."""
+    """OCR facade: remote gpu_ocr when OCR_REMOTE_URL is set, else local Paddle/Tesseract."""
 
     def __init__(self) -> None:
         self.settings = get_settings()
 
+    def remote_url(self) -> str:
+        return (self.settings.ocr_remote_url or "").strip().rstrip("/")
+
+    def uses_remote(self) -> bool:
+        return bool(self.remote_url())
+
     def is_available(self) -> bool:
         if not self.settings.ocr_enabled:
             return False
+        if self.uses_remote():
+            return bool((self.settings.ocr_service_token or "").strip())
         return paddleocr_available() or tesseract_available()
 
     def engine_name(self) -> str:
         if not self.settings.ocr_enabled:
             return "disabled"
+        if self.uses_remote():
+            return "remote"
         if paddleocr_available():
             return "paddleocr"
         if tesseract_available():
@@ -108,14 +160,74 @@ class OcrService:
     def status(self) -> dict:
         from app.services.ocr_langs import parse_ocr_langs
 
-        return {
+        base = {
             "enabled": self.settings.ocr_enabled,
             "engine": self.engine_name(),
+            "mode": "remote" if self.uses_remote() else "local",
             "ocr_langs": parse_ocr_langs(self.settings.ocr_lang),
             "paddleocr_installed": paddleocr_available(),
             "paddleocr_errors": dict(_paddle_init_errors),
             "tesseract_binary": bool(tesseract_binary()),
+            "remote_url": self.remote_url() or None,
+            "remote_health": None,
+            "paddleocr_error": None,
         }
+        if self.uses_remote():
+            base["remote_health"] = self.ping_remote()
+            rh = base["remote_health"] or {}
+            if rh.get("ok") is False:
+                base["paddleocr_error"] = rh.get("error") or "remote OCR unreachable"
+            elif not (self.settings.ocr_service_token or "").strip():
+                base["paddleocr_error"] = "OCR_SERVICE_TOKEN empty while OCR_REMOTE_URL is set"
+        elif _paddle_init_errors:
+            base["paddleocr_error"] = "; ".join(_paddle_init_errors.values())
+        return base
+
+    def ping_remote(self) -> dict:
+        """GET {OCR_REMOTE_URL}/health. Returns {ok, ...} without raising."""
+        url = self.remote_url()
+        if not url:
+            return {"ok": False, "error": "OCR_REMOTE_URL empty"}
+        try:
+            import httpx
+
+            timeout = float(self.settings.ocr_remote_timeout_seconds or 120)
+            with httpx.Client(timeout=min(timeout, 15.0)) as client:
+                r = client.get(f"{url}/health")
+            if r.status_code != 200:
+                return {"ok": False, "error": f"HTTP {r.status_code}", "body": r.text[:200]}
+            data = r.json()
+            data["ok"] = True
+            return data
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": safe_exc_message(exc)}
+
+    def _recognize_remote(self, png_bytes: bytes) -> OcrResult:
+        import httpx
+
+        url = self.remote_url()
+        token = (self.settings.ocr_service_token or "").strip()
+        if not token:
+            return OcrResult(engine="remote", error="OCR_SERVICE_TOKEN empty while OCR_REMOTE_URL is set")
+        timeout = float(self.settings.ocr_remote_timeout_seconds or 120)
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                r = client.post(
+                    f"{url}/v1/ocr/recognize",
+                    headers={"Authorization": f"Bearer {token}"},
+                    files={"file": ("page.png", png_bytes, "image/png")},
+                    data={"lang": self.settings.ocr_lang} if self.settings.ocr_lang else None,
+                )
+            if r.status_code != 200:
+                return OcrResult(
+                    engine="remote",
+                    error=f"remote OCR HTTP {r.status_code}: {r.text[:300]}",
+                )
+            return ocr_result_from_remote_json(r.json())
+        except Exception as exc:  # noqa: BLE001
+            msg = f"remote OCR failed: {safe_exc_message(exc)}"
+            logger.warning(msg)
+            return OcrResult(engine="remote", error=msg)
 
     def _get_paddle(self, lang: str):
         """One PaddleOCR instance per language code (``en`` / ``hi`` / ``te``)."""
@@ -216,14 +328,16 @@ class OcrService:
     def recognize_png(self, png_bytes: bytes) -> OcrResult:
         """OCR a PNG image in-memory. Errors are reported, never swallowed as 'no text'.
 
-        ``OCR_LANG`` may be a comma-separated list (default ``en,hi,te``): each language is a separate
-        Paddle pass; overlapping boxes keep the higher-confidence line. Pages that look handwritten are
-        flagged (``likely_handwriting``) for review — text is still returned.
+        When ``OCR_REMOTE_URL`` is set, posts the PNG to gpu_ocr and maps the JSON back.
+        Otherwise runs local Paddle (multi-lang merge) / Tesseract.
         """
         from app.services.ocr_langs import likely_handwriting, merge_ocr_lines, parse_ocr_langs, tess_lang_string
 
         if not self.settings.ocr_enabled:
             return OcrResult(engine="disabled", error="OCR disabled (OCR_ENABLED=false)")
+
+        if self.uses_remote():
+            return self._recognize_remote(png_bytes)
 
         from PIL import Image
 

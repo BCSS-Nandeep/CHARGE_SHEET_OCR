@@ -63,6 +63,15 @@ OCR languages default to ``en,hi,te`` (English / Hindi / Telugu): each code is a
 merged by confidence. Pages that look handwritten get a ``LIKELY_HANDWRITING`` extraction warning for review.
 Override with ``OCR_LANG`` (e.g. ``en`` only for speed).
 
+On **dopams-etl**, point workers at the GPU microservice instead of a local Paddle install:
+
+```
+OCR_REMOTE_URL=http://192.168.103.10:8780
+OCR_SERVICE_TOKEN=<same as gpu_ocr>
+```
+
+See ``gpu_ocr/README.md``. ``python -m ocr_batch doctor`` reports remote vs local and pings ``/health``.
+
 ## Limits
 
 * Legacy `.doc` files (old binary Word), image files and Word charge sheets are reported as `unsupported`; nothing reads them.

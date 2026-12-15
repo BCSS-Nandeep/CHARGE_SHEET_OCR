@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     ocr_det_box_thresh: float = 0.3  # 0 = engine default
     # Explicit path to tesseract.exe when it is not on PATH.
     tesseract_cmd: str = ""
+    # Empty = local Paddle/Tesseract. Set to gpu_ocr base URL (e.g. http://192.168.103.10:8780).
+    ocr_remote_url: str = ""
+    ocr_service_token: str = ""
+    ocr_remote_timeout_seconds: float = 120.0
 
     # Hybrid stack (PyMuPDF router → Paddle/PP-Structure → Docling → VL).
     # Docling/VL are opt-in: they pull large models and are slow offline until cached.

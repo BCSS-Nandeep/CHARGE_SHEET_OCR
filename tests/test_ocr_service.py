@@ -7,7 +7,7 @@ import pytest
 from PIL import Image
 
 from app.services import ocr_service
-from app.services.ocr_service import OcrService
+from app.services.ocr_service import OcrService, ocr_result_from_remote_json
 
 
 def _png() -> bytes:
@@ -29,6 +29,7 @@ def test_pytesseract_without_binary_is_not_an_engine(monkeypatch):
 
 def test_engine_failure_is_reported_not_returned_as_empty_text(monkeypatch):
     monkeypatch.setenv("OCR_ENABLED", "true")
+    monkeypatch.delenv("OCR_REMOTE_URL", raising=False)
     from app.config import get_settings
 
     get_settings.cache_clear()
@@ -49,6 +50,7 @@ def test_engine_failure_is_reported_not_returned_as_empty_text(monkeypatch):
 
 def test_disabled_ocr_reports_reason(monkeypatch):
     monkeypatch.setenv("OCR_ENABLED", "false")
+    monkeypatch.delenv("OCR_REMOTE_URL", raising=False)
     from app.config import get_settings
 
     get_settings.cache_clear()
@@ -64,6 +66,119 @@ def test_parse_paddle_v3_and_v2_shapes_keep_boxes():
     v2 = [[[[[5, 5], [50, 5], [50, 25], [5, 25]], ("FIR No.", 0.95)]]]
     lines = OcrService._parse_paddle_result(v2)
     assert lines[0].text == "FIR No." and lines[0].bbox == (5.0, 5.0, 50.0, 25.0)
+
+
+def test_ocr_result_from_remote_json_maps_contract():
+    payload = {
+        "engine": "paddleocr+en,hi,te",
+        "langs_used": ["en", "hi", "te"],
+        "likely_handwriting": False,
+        "image_width": 100,
+        "image_height": 50,
+        "mean_confidence": 0.9,
+        "lines": [
+            {"text": "FIR No.", "confidence": 0.95, "bbox": [1, 2, 3, 4], "poly": [[1, 2], [3, 2], [3, 4], [1, 4]]},
+            {"text": "  ", "confidence": 0.1, "bbox": [0, 0, 1, 1], "poly": None},
+        ],
+        "error": None,
+    }
+    res = ocr_result_from_remote_json(payload)
+    assert res.engine.startswith("paddleocr")
+    assert res.langs_used == ["en", "hi", "te"]
+    assert res.image_width == 100 and res.image_height == 50
+    assert len(res.lines) == 1
+    assert res.lines[0].text == "FIR No." and res.lines[0].bbox == (1.0, 2.0, 3.0, 4.0)
+    assert res.lines[0].poly == [(1.0, 2.0), (3.0, 2.0), (3.0, 4.0), (1.0, 4.0)]
+    assert res.error is None
+
+
+def test_remote_branch_posts_multipart(monkeypatch):
+    monkeypatch.setenv("OCR_ENABLED", "true")
+    monkeypatch.setenv("OCR_REMOTE_URL", "http://gpu.example:8780/")
+    monkeypatch.setenv("OCR_SERVICE_TOKEN", "secret-token")
+    monkeypatch.setenv("OCR_LANG", "en,hi")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "engine": "paddleocr+en,hi",
+                "langs_used": ["en", "hi"],
+                "likely_handwriting": False,
+                "image_width": 40,
+                "image_height": 20,
+                "mean_confidence": 0.8,
+                "lines": [{"text": "HELLO", "confidence": 0.8, "bbox": [0, 0, 10, 10], "poly": None}],
+                "error": None,
+            }
+
+    calls = {}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, files=None, data=None):
+            calls["url"] = url
+            calls["headers"] = headers
+            calls["files"] = files
+            calls["data"] = data
+            return FakeResp()
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+
+    svc = OcrService()
+    assert svc.uses_remote() is True
+    assert svc.engine_name() == "remote"
+    assert svc.is_available() is True
+    res = svc.recognize_png(_png())
+    assert calls["url"] == "http://gpu.example:8780/v1/ocr/recognize"
+    assert calls["headers"]["Authorization"] == "Bearer secret-token"
+    assert calls["files"]["file"][0] == "page.png"
+    assert calls["data"]["lang"] == "en,hi"
+    assert res.lines[0].text == "HELLO"
+    assert res.engine == "paddleocr+en,hi"
+
+
+def test_local_branch_when_remote_url_empty(monkeypatch):
+    monkeypatch.setenv("OCR_ENABLED", "true")
+    monkeypatch.delenv("OCR_REMOTE_URL", raising=False)
+    monkeypatch.setenv("OCR_LANG", "en")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    monkeypatch.setattr(ocr_service, "paddleocr_available", lambda: False)
+    monkeypatch.setattr(ocr_service, "tesseract_binary", lambda: None)
+    svc = OcrService()
+    assert svc.uses_remote() is False
+    res = svc.recognize_png(_png())
+    assert res.engine == "none"
+    assert res.error and "No local OCR" in res.error
+
+
+def test_remote_missing_token_reports_error(monkeypatch):
+    monkeypatch.setenv("OCR_ENABLED", "true")
+    monkeypatch.setenv("OCR_REMOTE_URL", "http://gpu.example:8780")
+    monkeypatch.setenv("OCR_SERVICE_TOKEN", "")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    svc = OcrService()
+    assert svc.is_available() is False
+    res = svc.recognize_png(_png())
+    assert res.error and "OCR_SERVICE_TOKEN" in res.error
 
 
 @pytest.mark.ocr

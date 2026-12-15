@@ -1,0 +1,11 @@
+# GPU OCR microservice — install into gpu_ocr/.venv on dopams-gpu.
+# Paddle: use the same versions already verified on this host (see repo requirements.txt comments).
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pillow==11.1.0
+numpy==2.2.2
+httpx==0.28.1
+# Uncomment / pin to match /data/venv-ocr on dopams-gpu:
+# paddlepaddle-gpu==3.3.1
+# paddleocr==3.7.0

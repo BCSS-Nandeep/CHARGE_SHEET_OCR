@@ -108,8 +108,27 @@ def run(settings: BatchSettings, deep: bool = False, log=print) -> int:
                     "boto3 is not installed: reading falls back to the built-in client, and photographs cannot be uploaded "
                     "(pip install -r ocr_batch/requirements.txt)")
     if settings.cs_python and Path(settings.cs_python).exists():
-        ok, tail = _run(settings.cs_python, "from app.services.ocr_service import OcrService as O; s=O(); print(s.engine_name(), 'available' if s.is_available() else 'NOT available')", cs_dir)
-        add(OK if ok and "NOT" not in tail and "none" not in tail.lower() else FAIL, "OCR engine (PaddleOCR)", tail)
+        ok, tail = _run(
+            settings.cs_python,
+            "from app.services.ocr_service import OcrService as O; s=O(); st=s.status(); "
+            "print(st.get('mode'), st.get('engine'), 'available' if s.is_available() else 'NOT available', "
+            "st.get('remote_url') or '', (st.get('remote_health') or {}).get('ok'), st.get('paddleocr_error') or '')",
+            cs_dir,
+        )
+        is_remote = bool(ok and (tail or "").startswith("remote"))
+        label = "OCR engine (remote gpu_ocr)" if is_remote else "OCR engine (PaddleOCR / local)"
+        add(OK if ok and "NOT" not in tail and " none " not in f" {tail} " else FAIL, label, tail)
+        remote_url = (os.environ.get("OCR_REMOTE_URL") or "").strip()
+        if is_remote or remote_url:
+            ir_py = settings.ir_python if settings.ir_python and Path(settings.ir_python).exists() else settings.cs_python
+            cwd = ROOT if ir_py == settings.ir_python else cs_dir
+            ok, tail = _run(
+                ir_py,
+                "from app.services.ocr_service import OcrService as O; s=O(); h=s.ping_remote(); "
+                "print('ok' if h.get('ok') else 'FAIL', h.get('engine') or '', h.get('langs') or '', h.get('error') or '')",
+                cwd,
+            )
+            add(OK if ok and (tail or "").startswith("ok") else FAIL, "remote OCR /health", tail)
 
     from ocr_batch import docconv
 

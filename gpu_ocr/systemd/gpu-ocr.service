@@ -1,0 +1,19 @@
+[Unit]
+Description=DOPAMS GPU OCR (Paddle multi-lang)
+After=network.target
+
+[Service]
+Type=simple
+User=tgeagle
+Group=tgeagle
+WorkingDirectory=/home/tgeagle/CHARGE_SHEET_OCR
+EnvironmentFile=/home/tgeagle/CHARGE_SHEET_OCR/gpu_ocr/.env
+# Prefer dedicated venv; fall back path can be edited to /data/venv-ocr/bin/python if needed
+ExecStart=/home/tgeagle/CHARGE_SHEET_OCR/gpu_ocr/.venv/bin/python -m gpu_ocr.server
+Restart=on-failure
+RestartSec=5
+# One worker — Paddle models are heavy; do not raise without testing VRAM
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

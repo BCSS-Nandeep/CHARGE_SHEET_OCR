@@ -24,15 +24,26 @@ def health(settings: Settings = Depends(get_settings)) -> HealthResponse:
     ocr_status = ocr.status()
     misconfigured = auth_misconfigured(settings)
     vlm = VlmClient(settings).health() if settings.vlm_enabled else None
+    ocr_err = ocr_status.get("paddleocr_error")
+    remote_ok = True
+    if ocr_status.get("mode") == "remote":
+        rh = ocr_status.get("remote_health") or {}
+        remote_ok = bool(rh.get("ok"))
+        if not remote_ok and not ocr_err:
+            ocr_err = rh.get("error") or "remote OCR unreachable"
+    degraded = misconfigured or (ocr.settings.ocr_enabled and not ocr.is_available()) or (
+        ocr_status.get("mode") == "remote" and not remote_ok
+    )
     return HealthResponse(
-        status="degraded" if misconfigured else "ok",
+        status="degraded" if degraded else "ok",
         service=settings.app_name,
         version=__version__,
         offline_mode=settings.offline_mode,
         database=db_kind,
-        ocr_available=ocr.is_available(),
+        ocr_available=ocr.is_available() and remote_ok,
         ocr_engine=ocr_status["engine"],
-        ocr_error=ocr_status["paddleocr_error"],
+        ocr_error=ocr_err,
+        ocr_mode=ocr_status.get("mode") or "local",
         ppstructure_available=StructureService().is_available(),
         docling_available=DoclingService().is_available(),
         vl_available=VlService().is_available(),
