@@ -11,6 +11,21 @@ import re
 from typing import Any, Dict, List, Optional
 
 _DATE = r"\d{1,2}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{2,4}"
+# next-field labels that OCR layouts sometimes glue into the previous value cell
+_FIELD_BLEED = re.compile(
+    r"(?i)\b(?:year|fir\s*\.?\s*no|cr\.?\s*no|crime\s*no|act\s*/?\s*&?\s*sections?|charge\s*sheet|"
+    r"final\s*report|district|dated|police\s*station|type\s*of\s*final)\b"
+)
+# short keys: reject values longer than a real printed answer (sections intentionally omitted — they can be long)
+_MAX_LEN = {
+    "district": 45,
+    "police_station": 45,
+    "cr_no": 15,
+    "year": 4,
+    "fir_date": 14,
+    "chargesheet_no": 15,
+    "chargesheet_date": 14,
+}
 
 
 def _norm_label(s: Any) -> str:
@@ -28,13 +43,59 @@ def _field(fields: List[Dict[str, Any]], *names: str) -> Optional[str]:
     return None
 
 
+def _as_date(v: Optional[str]) -> Optional[str]:
+    """Keep only a real calendar date. Rejects broken placeholders ("-= Error =-") and paragraph bleed where the
+    labelled cell absorbed the next form rows but still contains a date somewhere. If the value *starts* with a
+    date and the rest is clearly the next form fields, the leading date alone is salvaged."""
+    if not v:
+        return None
+    v = re.sub(r"\s+", " ", v).strip()
+    m = re.fullmatch(rf"({_DATE})\.?", v)
+    if m:
+        return m.group(1)
+    m = re.match(rf"^({_DATE})\b", v)
+    if not m:
+        return None
+    rest = v[m.end():].strip(" ,.;:-")
+    if not rest:
+        return m.group(1)
+    # salvage leading date only when the tail is obvious form continuation, not arbitrary prose
+    if _FIELD_BLEED.search(rest) or re.match(r"\d+\.\s", rest):
+        return m.group(1)
+    return None
+
+
 def _date_field(fields: List[Dict[str, Any]], *names: str) -> Optional[str]:
     """Like ``_field``, but for a date-labelled field: some source forms carry a broken template placeholder
     ("-= Error =-") printed right where the date should be -- it is genuinely on the page, not an OCR error, so
     ``_field`` returns it as-is. Only a value that actually looks like a date is accepted; anything else is treated
     as not found, so the text-scan fallback below gets a chance instead of a placeholder being stored as a date."""
-    v = _field(fields, *names)
-    return v if v and re.search(_DATE, v) else None
+    return _as_date(_field(fields, *names))
+
+
+def _short_field(fields: List[Dict[str, Any]], name: str, *labels: str) -> Optional[str]:
+    """Like ``_field``, but rejects values that are clearly the next form rows glued into this cell (overlong,
+    multi-sentence, or containing the next field's label). Those are treated as not found so a text-scan
+    fallback can still recover a short answer when one is printed elsewhere."""
+    v = _field(fields, *labels)
+    if not v:
+        return None
+    v = re.sub(r"\s+", " ", v).strip()
+    if len(v) > _MAX_LEN[name]:
+        return None
+    if name in ("district", "police_station") and len(v.split()) > 6:
+        return None  # real PS/district names are short; longer runs are almost always glued prose
+    if _FIELD_BLEED.search(v):
+        return None
+    if re.search(r"[.!?]\s+[A-Z]", v):  # "Jagtial town. He is the Police…" / mid-cell sentence break
+        return None
+    if name == "year" and not re.fullmatch(r"\d{4}", v):
+        return None
+    if name == "chargesheet_no" and not re.match(r"\d", v):  # reject bleed like "/2022" with no sheet number
+        return None
+    if name == "cr_no" and not re.search(r"\d", v):
+        return None
+    return v
 
 
 def _clean(v: Optional[str]) -> Optional[str]:
@@ -47,12 +108,12 @@ def _clean(v: Optional[str]) -> Optional[str]:
 def extract_keys(fields: List[Dict[str, Any]], text: str) -> Dict[str, Any]:
     flat = re.sub(r"\s+", " ", text or "")
     keys: Dict[str, Optional[str]] = {
-        "district": _field(fields, "District"),
-        "police_station": _field(fields, "Police Station", "P.S.", "PS"),
-        "cr_no": _field(fields, "Cr. No.", "Cr No", "Crime No", "FIR No", "Cr.No"),
-        "year": _field(fields, "Year"),
-        "fir_date": _field(fields, "Dated", "FIR Date", "Date of FIR"),
-        "chargesheet_no": _field(fields, "Charge sheet No.", "Chargesheet No", "Final Report No"),
+        "district": _short_field(fields, "district", "District"),
+        "police_station": _short_field(fields, "police_station", "Police Station", "P.S.", "PS"),
+        "cr_no": _short_field(fields, "cr_no", "Cr. No.", "Cr No", "Crime No", "FIR No", "Cr.No"),
+        "year": _short_field(fields, "year", "Year"),
+        "fir_date": _as_date(_field(fields, "Dated", "FIR Date", "Date of FIR")),
+        "chargesheet_no": _short_field(fields, "chargesheet_no", "Charge sheet No.", "Chargesheet No", "Final Report No"),
         "chargesheet_date": _date_field(fields, "Date", "Charge sheet Date", "Chargesheet Date"),
         "sections": _field(fields, "Act/Sections", "Acts and Sections", "Act & Sections", "Sections"),
     }

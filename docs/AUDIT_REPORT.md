@@ -290,3 +290,9 @@ mapping / confidence / backlog composition.
 - **Value-before-label parser shift** — still deferred (needs lookback/buffering rewrite).
 - **Father-name confidence fix** was not re-exercised by a mismatch in run 2 (3/3 compared father_names matched); unit tests cover the formula.
 - **MinIO upload key has no delete:** any photo object uploaded during QA cannot be removed with the write credentials (orphans unlinked from DB after revoke).
+
+### 11.4 CS key over-capture fix (follow-up)
+
+`ocr_batch/cs_keys.py` now rejects short-key values that are clearly glued form rows (overlong, >6-word
+PS/district, next-field label bleed, multi-sentence prose) and keeps only a clean / leading date for date
+fields. Text-scan fallback can still recover a short answer when one is printed elsewhere.

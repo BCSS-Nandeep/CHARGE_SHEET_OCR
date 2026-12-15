@@ -55,3 +55,46 @@ def test_a_broken_placeholder_still_allows_the_text_scan_fallback_to_find_a_real
     out = extract_keys(fields, "Charge Sheet Date: 18-12-2021")
     assert out["keys"]["chargesheet_date"] == "18-12-2021"
     assert out["sources"]["chargesheet_date"] == "text"
+
+
+def test_a_police_station_cell_that_absorbed_the_next_form_rows_is_rejected():
+    """OCR layouts sometimes glue Year / FIR into the P.S. value cell. That must not be stored as the station name."""
+    fields = [{"label": "Police Station", "value": "GOPALAPURAM DIVN : GOPALAPURAM YEAR : 2024"}]
+    out = extract_keys(fields, "P.S: Gopalapuram, Year: 2024, FIR No. 10/2024")
+    assert out["keys"]["police_station"] == "Gopalapuram"
+    assert out["sources"]["police_station"] == "text"
+
+
+def test_a_prose_sentence_in_the_police_station_cell_is_rejected():
+    fields = [{"label": "Police Station", "value": "Jagtial town. He is the Police personnel"}]
+    out = extract_keys(fields, "")
+    assert "police_station" not in out["keys"]
+    # same bleed without a period still fails the word-count guard
+    fields = [{"label": "Police Station", "value": "Jagtial town He is the Police personnel"}]
+    assert "police_station" not in extract_keys(fields, "")["keys"]
+
+
+def test_a_date_cell_that_absorbed_act_sections_keeps_only_the_leading_date():
+    fields = [{
+        "label": "Date",
+        "value": ("29.06.2024 4. Act: Drugs Psychotropic Substances Act- 1985 Narcotic and : "
+                  "8 (C) r/w20 (b) (ii) (A) of NDPS Act - 1985 5. Type of Final Form/ Report : Charge Sheet"),
+    }]
+    out = extract_keys(fields, "")
+    assert out["keys"]["chargesheet_date"] == "29.06.2024"
+
+
+def test_fir_date_bleed_into_final_report_text_keeps_only_the_leading_date():
+    fields = [{
+        "label": "FIR Date",
+        "value": "02-11-2023 Final Report/Charge Sheet No & date -1.2024 I Dated. Act/Sections U/s 8(c)",
+    }]
+    out = extract_keys(fields, "")
+    assert out["keys"]["fir_date"] == "02-11-2023"
+
+
+def test_a_chargesheet_number_that_is_only_a_year_slash_is_rejected():
+    fields = [{"label": "Charge sheet No.", "value": "/2022"}]
+    out = extract_keys(fields, "Charge Sheet No. 70/2024")
+    assert out["keys"]["chargesheet_no"] == "70/2024"
+    assert out["sources"]["chargesheet_no"] == "text"
