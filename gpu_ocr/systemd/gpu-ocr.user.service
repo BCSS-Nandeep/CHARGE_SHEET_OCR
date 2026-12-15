@@ -1,0 +1,15 @@
+[Unit]
+Description=DOPAMS GPU OCR (Paddle multi-lang) — user unit
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/CHARGE_SHEET_OCR
+EnvironmentFile=%h/CHARGE_SHEET_OCR/gpu_ocr/.env
+ExecStart=%h/CHARGE_SHEET_OCR/gpu_ocr/.venv/bin/python -m gpu_ocr.server
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=default.target

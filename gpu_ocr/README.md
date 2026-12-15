@@ -1,44 +1,51 @@
-# GPU OCR service
+# GPU OCR microservice (`gpu_ocr`)
 
-Standalone PaddleOCR HTTP service (English / Hindi / Telugu). Deploy on **dopams-gpu**; call from **dopams-etl**.
+Standalone FastAPI service that runs PaddleOCR (`en` / `hi` / `te`) on **dopams-gpu**.
+IR/CS workers on **dopams-etl** call it over LAN when `OCR_REMOTE_URL` is set.
 
 ## API
 
-| Method | Path | Auth | Body |
-|---|---|---|---|
-| GET | `/health` | none | — |
-| POST | `/v1/ocr/recognize` | `Authorization: Bearer <OCR_SERVICE_TOKEN>` | multipart `file` (PNG), optional `lang` |
+| Method | Path | Auth | Notes |
+|--------|------|------|--------|
+| `GET` | `/health` | none | `{status, engine, langs, paddle_ok}` |
+| `POST` | `/v1/ocr/recognize` | `Authorization: Bearer <OCR_SERVICE_TOKEN>` | multipart `file` (PNG) + optional `lang` |
 
-Response matches app `OcrResult` JSON (`engine`, `langs_used`, `likely_handwriting`, `lines[]`, …).
+Response matches app `OcrResult` (engine, langs_used, likely_handwriting, lines[], error).
 
-OpenAPI: `http://<host>:8780/docs` when the service is up.
-
-## Run locally (gpu)
+## Run on dopams-gpu
 
 ```bash
 cd ~/CHARGE_SHEET_OCR
-python3 -m venv gpu_ocr/.venv
-source gpu_ocr/.venv/bin/activate
-pip install -r gpu_ocr/requirements.txt
-# install paddlepaddle-gpu + paddleocr matching /data/venv-ocr
-cp gpu_ocr/.env.example gpu_ocr/.env   # set OCR_SERVICE_TOKEN
-set -a; source gpu_ocr/.env; set +a
-python -m gpu_ocr.server
+git pull
+bash gpu_ocr/scripts/bootstrap_gpu.sh   # creates .venv, .env token, links /data/venv-ocr site-packages
+# user systemd (no root):
+mkdir -p ~/.config/systemd/user
+cp gpu_ocr/systemd/gpu-ocr.user.service ~/.config/systemd/user/gpu-ocr.service
+systemctl --user daemon-reload
+systemctl --user enable --now gpu-ocr
+curl -sS http://127.0.0.1:8780/health
+# keep running after logout (needs once, if allowed):
+# sudo loginctl enable-linger tgeagle
 ```
 
-## systemd
+System unit (root): `gpu_ocr/systemd/gpu-ocr.service` → `/etc/systemd/system/`.
+
+Env file: `gpu_ocr/.env` (`OCR_SERVICE_TOKEN`, `OCR_LANG=en,hi,te`, port **8780**).
+
+## Configure dopams-etl
+
+In repo `.env` and/or `.env.batch` (and `vendor/charge_sheet_ocr/.env` for CS):
+
+```
+OCR_REMOTE_URL=http://192.168.103.10:8780
+OCR_SERVICE_TOKEN=<same as gpu_ocr/.env>
+OCR_REMOTE_TIMEOUT_SECONDS=120
+```
+
+Empty `OCR_REMOTE_URL` → local Paddle/Tesseract fallback.
+
+Smoke from etl (with `/tmp/ocr_smoke.png` present):
 
 ```bash
-sudo cp gpu_ocr/systemd/gpu-ocr.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now gpu-ocr
-curl -sS http://127.0.0.1:8780/health
-```
-
-## Client (etl)
-
-```env
-OCR_REMOTE_URL=http://192.168.103.10:8780
-OCR_SERVICE_TOKEN=<same as gpu>
-OCR_REMOTE_TIMEOUT_SECONDS=120
+bash gpu_ocr/scripts/smoke_curl.sh
 ```
