@@ -104,3 +104,32 @@ def test_wrong_document_gate_helper_matches_the_rule_reader():
     assert gate is not None and gate["code"] == "wrong_document_type"
     assert is_wrong_document({"review_flags": [gate]})
     assert is_wrong_document(["wrong_document_type"])
+
+
+def test_older_field_list_ir_is_not_gated_as_wrong_document():
+    """Real IRs that omit Annexure-11 section titles (a/b/c particulars forms) must still pass the gate."""
+    from ocr_batch.ir_rules import looks_like_interrogation_report, wrong_document_gate
+
+    # Shape of 001d4f32 (OCR typo Interogation) — Ramagundam-style particulars form
+    messy = (
+        "Interogation Report of CCI-2\nRecorded by\nat Police Station Ramagundam.\n"
+        "a) Alias if any\nb) Height\nd) Identification Marks\ne) Marital status\n"
+        "f) Father's Name\nk) Present Address\nl) Permanent Address\n"
+        "INTERROGATION REPORT\na) Brief facts of the case:- Remand Report\n"
+        "b) Complete Details of Father and Mother:- (FAMILY TREE)\n"
+        "NOW CASES CONFESSED\nCr.No.\nSec.of law\n"
+    )
+    # Shape of 00016bb4 — numbered field list IR
+    numbered = (
+        "Interrogation Report of Ghantekampu Durgha Prasad S/o Venkanna, Age: 20 Years\n"
+        "2. Full Name with Alias\n3. Father/Guardian Name with Alias\n"
+        "7. Descriptive Rolls\nIdentification Marks\n"
+        "8 Permanent Address with Police station\n9 Present Address with Police station\n"
+        "13 Local Person(s) details (who can identify the accused)\n"
+        "LIFE HISTORY/BACKGROUND/ROLE/PART IN THE COMMISSION OF OFFENCE:\n"
+    )
+    assert looks_like_interrogation_report(messy)
+    assert looks_like_interrogation_report(numbered)
+    assert wrong_document_gate(messy) is None
+    assert wrong_document_gate(numbered) is None
+    assert wrong_document_gate("ARREST/COURT SURRENDER FORM\nFIR No.: 1\n") is not None

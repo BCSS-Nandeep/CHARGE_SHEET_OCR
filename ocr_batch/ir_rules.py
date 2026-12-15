@@ -209,8 +209,39 @@ def read_section(spec: SectionSpec, index: EvidenceIndex) -> Dict[str, Any]:
     return out
 
 
-# Gate: fewer than this many of the 32 numbered Annexure-11 sections → treat as a non-IR document.
+# Gate: fewer than this many of the 32 numbered Annexure-11 sections → treat as a non-IR document
+# unless ``looks_like_interrogation_report`` finds an older/alternate IR field-list template.
 WRONG_DOCUMENT_SECTION_MAX = 2
+
+# Title line (OCR often drops one 'r': "Interogation"). Alternate templates omit Annexure-11 headings
+# but still open with this and a long a/b/c particulars block.
+_IR_TITLE_RE = re.compile(r"\binterro?gation\s+reports?\b", re.I)
+
+# Field labels common to both Annexure-11 and older DOPAMS IR forms (English OCR text).
+_IR_FIELD_MARKERS: Tuple[re.Pattern, ...] = tuple(
+    re.compile(p, re.I)
+    for p in (
+        r"\balias\b",
+        r"father'?s?\s*name|father\s*/\s*guardian",
+        r"present\s+address",
+        r"permanent\s+address",
+        r"identification\s+marks?",
+        r"marital\s+status",
+        r"brief\s+facts\s+of\s+the\s+case",
+        r"family\s+tree",
+        r"cases?\s+confessed|now\s+cases\s+confessed",
+        r"descriptive\s+rolls?",
+        r"\baadha?r\b",
+        r"phone\s*/\s*cell\s+number\s+used|cell\s+no\.?\s*used\s+by\s+the\s+accused",
+        r"life\s+history|background\s*/\s*role",
+        r"name,?\s*designation\s+of\s+the\s+interrogator",
+        r"native\s+place",
+        r"living\s+status",
+        r"education\s+(details|qualifications)",
+        r"full\s+name\s+with\s+alias",
+        r"local\s+person\(s\)\s+details",
+    )
+)
 
 
 def count_numbered_sections_found(text: str) -> Tuple[int, int]:
@@ -221,13 +252,29 @@ def count_numbered_sections_found(text: str) -> Tuple[int, int]:
     return found, total
 
 
-def wrong_document_gate(text: str) -> Optional[Dict[str, Any]]:
-    """Return a ``wrong_document_type`` flag dict when ``text`` does not look like an Annexure-11 IR; else None.
+def looks_like_interrogation_report(text: str) -> bool:
+    """True for real IRs that are not Annexure-11-shaped (older a/b/c field lists, scanned OCR).
 
-    Used both inside the rule reader and as a hard gate in the IR worker (so a VLM-mapped result is gated the same way).
+    Requires the IR title plus several classic field labels, so court surrender / notice forms stay gated out.
+    """
+    raw = text or ""
+    if not _IR_TITLE_RE.search(raw):
+        return False
+    hits = sum(1 for pat in _IR_FIELD_MARKERS if pat.search(raw))
+    return hits >= 3
+
+
+def wrong_document_gate(text: str) -> Optional[Dict[str, Any]]:
+    """Return a ``wrong_document_type`` flag when ``text`` is unlikely to be an interrogation report; else None.
+
+    Annexure-11 section headings are the primary signal. Older / alternate IR templates often lack those
+    headings but still say ``Interrogation Report`` and list particulars — those must not be gated out.
+    Used in the rule reader and as a hard gate in the IR worker (VLM path included).
     """
     found, total = count_numbered_sections_found(text)
     if found > WRONG_DOCUMENT_SECTION_MAX:
+        return None
+    if looks_like_interrogation_report(text):
         return None
     return {
         "section": None,
