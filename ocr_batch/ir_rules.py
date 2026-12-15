@@ -252,13 +252,19 @@ def count_numbered_sections_found(text: str) -> Tuple[int, int]:
     return found, total
 
 
+def mentions_interrogation_report(text: str) -> bool:
+    """True when the document text explicitly names an interrogation report (OCR may drop one 'r')."""
+    return bool(_IR_TITLE_RE.search(text or ""))
+
+
 def looks_like_interrogation_report(text: str) -> bool:
     """True for real IRs that are not Annexure-11-shaped (older a/b/c field lists, scanned OCR).
 
-    Requires the IR title plus several classic field labels, so court surrender / notice forms stay gated out.
+    Requires an explicit IR title plus several classic field labels. Mapping still uses only values
+    present in the text — nothing is inferred to fill gaps.
     """
     raw = text or ""
-    if not _IR_TITLE_RE.search(raw):
+    if not mentions_interrogation_report(raw):
         return False
     hits = sum(1 for pat in _IR_FIELD_MARKERS if pat.search(raw))
     return hits >= 3
@@ -267,14 +273,28 @@ def looks_like_interrogation_report(text: str) -> bool:
 def wrong_document_gate(text: str) -> Optional[Dict[str, Any]]:
     """Return a ``wrong_document_type`` flag when ``text`` is unlikely to be an interrogation report; else None.
 
-    Annexure-11 section headings are the primary signal. Older / alternate IR templates often lack those
-    headings but still say ``Interrogation Report`` and list particulars — those must not be gated out.
-    Used in the rule reader and as a hard gate in the IR worker (VLM path included).
+    Rules (all apply; first failure wins):
+    1. The document must explicitly mention an interrogation report (no title → reject).
+    2. Else Annexure-11 numbered sections, or an older field-list IR shape, must be present.
+    Mapping never invents missing fields — only values found in the document are kept.
     """
-    found, total = count_numbered_sections_found(text)
+    raw = text or ""
+    found, total = count_numbered_sections_found(raw)
+    if not mentions_interrogation_report(raw):
+        return {
+            "section": None,
+            "path": None,
+            "code": "wrong_document_type",
+            "detail": ("document text does not mention an interrogation report; "
+                       "rejecting under the explicit-title criterion "
+                       f"(also only {found} of {total} Annexure-11 sections matched)"),
+            "found_numbered": found,
+            "total_numbered": total,
+            "reason": "missing_interrogation_report_mention",
+        }
     if found > WRONG_DOCUMENT_SECTION_MAX:
         return None
-    if looks_like_interrogation_report(text):
+    if looks_like_interrogation_report(raw):
         return None
     return {
         "section": None,
@@ -284,6 +304,7 @@ def wrong_document_gate(text: str) -> Optional[Dict[str, Any]]:
                    "likely is not an Annexure-11 Interrogation Report"),
         "found_numbered": found,
         "total_numbered": total,
+        "reason": "insufficient_annexure11_sections",
     }
 
 

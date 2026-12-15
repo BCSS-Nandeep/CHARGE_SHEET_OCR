@@ -24,6 +24,7 @@ def _table(doc, rows):
 
 def _report(path: Path) -> Path:
     d = docx.Document()
+    d.add_paragraph("Interrogation Report")
     d.add_paragraph("1. INDIVIDUAL PARTICULARS")
     _table(d, [["1.", "First name", "Ravi Kumar"], ["2.", "Father", "Suresh"], ["3.", "Age", "30"],
                ["4.", "Nationality", "India"], ["5.", "Present address", "H.No 1, Alwal"]])
@@ -87,7 +88,8 @@ def test_a_document_that_is_not_an_interrogation_report_is_flagged_not_silently_
     std = rule_map_markdown(md)
     flags = [f for f in std["review_flags"] if f["code"] == "wrong_document_type"]
     assert len(flags) == 1
-    assert "0 of" in flags[0]["detail"]
+    assert flags[0].get("reason") == "missing_interrogation_report_mention"
+    assert "does not mention an interrogation report" in flags[0]["detail"]
 
 
 def test_a_normal_report_is_never_flagged_as_the_wrong_document_type(tmp_path):
@@ -102,8 +104,23 @@ def test_wrong_document_gate_helper_matches_the_rule_reader():
     other = "ARREST/COURT SURRENDER FORM\n\nPolice Station: Alwal PS\nFIR No.: 166/2025\n"
     gate = wrong_document_gate(other)
     assert gate is not None and gate["code"] == "wrong_document_type"
+    assert gate.get("reason") == "missing_interrogation_report_mention"
     assert is_wrong_document({"review_flags": [gate]})
     assert is_wrong_document(["wrong_document_type"])
+
+
+def test_no_interrogation_report_mention_rejects_even_with_section_like_headings():
+    """Additional criterion: without an explicit IR title, reject — do not infer document type."""
+    from ocr_batch.ir_rules import wrong_document_gate
+
+    # Looks section-shaped but never says interrogation report
+    md = (
+        "1. INDIVIDUAL PARTICULARS\nFirst name: Ravi\n"
+        "2. UNIQUE IDENTIFIERS\nMobile number: 9876543210\n"
+        "16. ARREST PARTICULARS\nPolice Station: Alwal PS\n"
+    )
+    gate = wrong_document_gate(md)
+    assert gate is not None and gate["reason"] == "missing_interrogation_report_mention"
 
 
 def test_older_field_list_ir_is_not_gated_as_wrong_document():
