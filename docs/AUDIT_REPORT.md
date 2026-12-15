@@ -270,17 +270,18 @@ mapping / confidence / backlog composition.
 
 ### 11.2 Run 1 vs run 2 (same method, fresh random docs)
 
-| Metric | Run 1 (pre-fix) | Run 2 (post-`c41c975`) |
-|---|---|---|
-| IR status | 17 done, **3 unsupported** (images) | 19 done, **1 failed** (image converted, no usable text) |
-| IR validation confidence | low 11 / medium 4 / high 2 | low 16 / medium 2 / high 1 |
-| IR heavy review flags (≥25) | 10 / 17 | 16 / 19 |
-| IR `wrong_document_type` | n/a (not flagged yet) | **6 / 19** |
-| IR OCR engine confidence (where present) | avg ~0.97 | avg ~0.94 (min 0.79) |
-| CS status | 20 done | 20 done |
-| CS `-= Error =-` as `chargesheet_date` | **3–4 / 20** | **0 / 20** |
-| CS FIR found in text | 18 / 20 | 19 / 20 |
-| CS all CCTNS values found | 17 / 20 | 14 / 20 |
+| Metric | Run 1 (pre-fix) | Run 2 (post-`c41c975`) | Run 3 (post-`9de0f4b` over-capture) |
+|---|---|---|---|
+| IR status | 17 done, **3 unsupported** (images) | 19 done, **1 failed** (image converted, no usable text) | 19 done, 1 failed; **1 image converted and done** |
+| IR validation confidence | low 11 / medium 4 / high 2 | low 16 / medium 2 / high 1 | low 17 / medium 1 / high 1 |
+| IR heavy review flags (≥25) | 10 / 17 | 16 / 19 | 10 / 19 |
+| IR `wrong_document_type` | n/a (not flagged yet) | **6 / 19** | **6 / 19** |
+| IR OCR engine confidence (where present) | avg ~0.97 | avg ~0.94 (min 0.79) | avg ~0.93 (min 0.64) |
+| CS status | 20 done | 20 done | 20 done (all `complete`) |
+| CS `-= Error =-` as `chargesheet_date` | **3–4 / 20** | **0 / 20** | **0 / 20** |
+| CS overlong/bleed short keys | present | present | **0** |
+| CS FIR found in text | 18 / 20 | 19 / 20 | 19 / 20 |
+| CS all CCTNS values found | 17 / 20 | 14 / 20 | 14 / 20 |
 
 ### 11.3 Still open after both samples
 
