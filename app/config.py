@@ -62,7 +62,8 @@ class Settings(BaseSettings):
     vlm_dpi: int = 150  # page render resolution sent to the VLM
 
     ocr_enabled: bool = True
-    ocr_lang: str = "en"
+    # Comma-separated Paddle lang codes. Multi-lang pages run one pass per code and merge by box confidence.
+    ocr_lang: str = "en,hi,te"
     ocr_min_text_chars: int = 40
     ocr_dpi: int = 200
     # Paddle 3.x oneDNN kernels crash on some CPUs/models

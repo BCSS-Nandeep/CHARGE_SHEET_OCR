@@ -59,6 +59,10 @@ from, so a retry never fetches the original again.
 services (`BATCH_IR_USE_VLM`, `BATCH_CS_USE_VLM`): it needs minutes per page on a CPU. The vendored charge-sheet `.env` switches it on;
 the batch overrides that.
 
+OCR languages default to ``en,hi,te`` (English / Hindi / Telugu): each code is a separate Paddle pass, then boxes are
+merged by confidence. Pages that look handwritten get a ``LIKELY_HANDWRITING`` extraction warning for review.
+Override with ``OCR_LANG`` (e.g. ``en`` only for speed).
+
 ## Limits
 
 * Legacy `.doc` files (old binary Word), image files and Word charge sheets are reported as `unsupported`; nothing reads them.

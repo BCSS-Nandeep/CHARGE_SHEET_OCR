@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     llm_allow_external: bool = False
 
     ocr_enabled: bool = True
-    ocr_lang: str = "en"
+    ocr_lang: str = "en,hi,te"
     ocr_min_text_chars: int = 40
     ocr_dpi: int = 200
     # Paddle 3.x oneDNN kernels crash on some CPUs/models

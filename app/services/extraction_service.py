@@ -158,6 +158,11 @@ class ExtractionService:
                 low_ratio = (
                     sum(1 for l in res.lines if l.confidence < 0.5) / len(res.lines) if res.lines else 1.0
                 )
+                if getattr(res, "likely_handwriting", False):
+                    warnings.append(
+                        f"LIKELY_HANDWRITING page {page.page_number}: OCR looks handwritten / low-confidence — human review recommended"
+                    )
+                    summary.note = (summary.note + "; " if summary.note else "") + "likely handwriting"
                 label_hits = count_label_hits(ocr_text)
                 accept, gate3_reasons = ocr_accept(
                     ocr_char_count=len(ocr_text.strip()),

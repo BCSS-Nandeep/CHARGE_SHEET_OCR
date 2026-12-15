@@ -26,8 +26,8 @@ logger = get_logger(__name__)
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
 _ocr_lock = threading.Lock()
-_ocr_instance = None
-_paddle_init_error: Optional[str] = None
+_ocr_by_lang: dict = {}  # paddle lang code -> PaddleOCR instance
+_paddle_init_errors: dict = {}  # lang -> error string (per-lang; one bad lang must not kill the others)
 
 _WINDOWS_TESSERACT = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
 
@@ -47,6 +47,8 @@ class OcrResult:
     image_width: int = 0
     image_height: int = 0
     error: Optional[str] = None
+    langs_used: List[str] = field(default_factory=list)
+    likely_handwriting: bool = False
 
     @property
     def text(self) -> str:
@@ -92,34 +94,36 @@ class OcrService:
     def is_available(self) -> bool:
         if not self.settings.ocr_enabled:
             return False
-        paddle_usable = paddleocr_available() and _paddle_init_error is None
-        return paddle_usable or tesseract_available()
+        return paddleocr_available() or tesseract_available()
 
     def engine_name(self) -> str:
         if not self.settings.ocr_enabled:
             return "disabled"
-        if paddleocr_available() and _paddle_init_error is None:
+        if paddleocr_available():
             return "paddleocr"
         if tesseract_available():
             return "tesseract"
         return "none"
 
     def status(self) -> dict:
+        from app.services.ocr_langs import parse_ocr_langs
+
         return {
             "enabled": self.settings.ocr_enabled,
             "engine": self.engine_name(),
+            "ocr_langs": parse_ocr_langs(self.settings.ocr_lang),
             "paddleocr_installed": paddleocr_available(),
-            "paddleocr_error": _paddle_init_error,
+            "paddleocr_errors": dict(_paddle_init_errors),
             "tesseract_binary": bool(tesseract_binary()),
         }
 
-    def _get_paddle(self):
-        global _ocr_instance, _paddle_init_error
-        if not paddleocr_available() or _paddle_init_error is not None:
+    def _get_paddle(self, lang: str):
+        """One PaddleOCR instance per language code (``en`` / ``hi`` / ``te``)."""
+        if not paddleocr_available() or lang in _paddle_init_errors:
             return None
         with _ocr_lock:
-            if _ocr_instance is not None:
-                return _ocr_instance
+            if lang in _ocr_by_lang:
+                return _ocr_by_lang[lang]
             try:
                 from paddleocr import PaddleOCR
 
@@ -134,8 +138,8 @@ class OcrService:
                     if self.settings.ocr_det_box_thresh > 0:
                         tuning["text_det_box_thresh"] = self.settings.ocr_det_box_thresh
                     orient = bool(self.settings.ocr_use_orientation)
-                    _ocr_instance = PaddleOCR(
-                        lang=self.settings.ocr_lang,
+                    inst = PaddleOCR(
+                        lang=lang,
                         use_textline_orientation=orient,
                         use_doc_orientation_classify=orient,
                         use_doc_unwarping=False,
@@ -145,20 +149,21 @@ class OcrService:
                     )
                 except TypeError:
                     # PaddleOCR 2.x constructor
-                    _ocr_instance = PaddleOCR(
+                    inst = PaddleOCR(
                         use_angle_cls=True,
-                        lang=self.settings.ocr_lang,
+                        lang=lang,
                         show_log=False,
                         enable_mkldnn=self.settings.ocr_enable_mkldnn,
                     )
-                logger.info("PaddleOCR initialized locally")
-                return _ocr_instance
+                _ocr_by_lang[lang] = inst
+                logger.info("PaddleOCR initialized locally lang=%s", lang)
+                return inst
             except Exception as exc:
-                _paddle_init_error = (
-                    f"PaddleOCR init failed ({safe_exc_message(exc)}). Models must be "
+                _paddle_init_errors[lang] = (
+                    f"PaddleOCR init failed for lang={lang} ({safe_exc_message(exc)}). Models must be "
                     "cached locally; downloads are blocked in offline mode."
                 )
-                logger.warning(_paddle_init_error)
+                logger.warning(_paddle_init_errors[lang])
                 return None
 
     @staticmethod
@@ -209,7 +214,14 @@ class OcrService:
         return lines
 
     def recognize_png(self, png_bytes: bytes) -> OcrResult:
-        """OCR a PNG image in-memory. Errors are reported, never swallowed as 'no text'."""
+        """OCR a PNG image in-memory. Errors are reported, never swallowed as 'no text'.
+
+        ``OCR_LANG`` may be a comma-separated list (default ``en,hi,te``): each language is a separate
+        Paddle pass; overlapping boxes keep the higher-confidence line. Pages that look handwritten are
+        flagged (``likely_handwriting``) for review — text is still returned.
+        """
+        from app.services.ocr_langs import likely_handwriting, merge_ocr_lines, parse_ocr_langs, tess_lang_string
+
         if not self.settings.ocr_enabled:
             return OcrResult(engine="disabled", error="OCR disabled (OCR_ENABLED=false)")
 
@@ -218,39 +230,54 @@ class OcrService:
         img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
         width, height = img.size
         errors: List[str] = []
+        langs = parse_ocr_langs(self.settings.ocr_lang)
 
-        paddle = self._get_paddle()
-        if paddle is not None:
+        if paddleocr_available():
             try:
                 import numpy as np
 
                 arr = np.array(img)
-                with _ocr_lock:
-                    if hasattr(paddle, "predict"):
-                        result = paddle.predict(arr)
-                    else:
-                        result = paddle.ocr(arr, cls=True)
-                return OcrResult(
-                    engine="paddleocr",
-                    lines=self._parse_paddle_result(result),
-                    image_width=width,
-                    image_height=height,
-                )
+                groups: List[List[OcrLine]] = []
+                used: List[str] = []
+                for lang in langs:
+                    paddle = self._get_paddle(lang)
+                    if paddle is None:
+                        if lang in _paddle_init_errors:
+                            errors.append(_paddle_init_errors[lang])
+                        continue
+                    with _ocr_lock:
+                        if hasattr(paddle, "predict"):
+                            result = paddle.predict(arr)
+                        else:
+                            result = paddle.ocr(arr, cls=True)
+                    groups.append(self._parse_paddle_result(result))
+                    used.append(lang)
+                if groups:
+                    lines = merge_ocr_lines(groups) if len(groups) > 1 else list(groups[0])
+                    return OcrResult(
+                        engine="paddleocr" + (f"+{','.join(used)}" if len(used) > 1 else ""),
+                        lines=lines,
+                        image_width=width,
+                        image_height=height,
+                        langs_used=used,
+                        likely_handwriting=likely_handwriting(lines),
+                    )
             except Exception as exc:
                 msg = f"PaddleOCR failed: {safe_exc_message(exc)}"
                 logger.warning(msg)
                 errors.append(msg)
-        elif _paddle_init_error:
-            errors.append(_paddle_init_error)
 
         binary = tesseract_binary()
         if binary and importlib.util.find_spec("pytesseract") is not None:
             try:
+                lines = _tesseract_lines(img, binary, tess_lang_string(langs))
                 return OcrResult(
                     engine="tesseract",
-                    lines=_tesseract_lines(img, binary, self.settings.ocr_lang),
+                    lines=lines,
                     image_width=width,
                     image_height=height,
+                    langs_used=list(langs),
+                    likely_handwriting=likely_handwriting(lines),
                 )
             except Exception as exc:
                 msg = f"Tesseract failed: {safe_exc_message(exc)}"
@@ -298,7 +325,8 @@ def _tesseract_lines(img, binary: str, lang: str) -> List[OcrLine]:
     import pytesseract
 
     pytesseract.pytesseract.tesseract_cmd = binary
-    tess_lang = {"en": "eng", "hi": "hin"}.get(lang, lang)
+    # ``lang`` may already be ``eng+hin+tel`` from tess_lang_string(); map single codes too
+    tess_lang = lang if "+" in lang else {"en": "eng", "hi": "hin", "te": "tel"}.get(lang, lang)
     data = pytesseract.image_to_data(img, lang=tess_lang, output_type=pytesseract.Output.DICT)
     grouped: dict = {}
     for i, word in enumerate(data.get("text", [])):

@@ -37,8 +37,11 @@ def test_engine_failure_is_reported_not_returned_as_empty_text(monkeypatch):
         def predict(self, _):
             raise RuntimeError("kernel not supported")
 
-    monkeypatch.setattr(OcrService, "_get_paddle", lambda self: Broken())
+    monkeypatch.setattr(ocr_service, "paddleocr_available", lambda: True)
+    monkeypatch.setattr(OcrService, "_get_paddle", lambda self, lang="en": Broken())
     monkeypatch.setattr(ocr_service, "tesseract_binary", lambda: None)
+    monkeypatch.setenv("OCR_LANG", "en")
+    get_settings.cache_clear()
     res = OcrService().recognize_png(_png())
     assert res.lines == []
     assert res.error and "PaddleOCR failed" in res.error
