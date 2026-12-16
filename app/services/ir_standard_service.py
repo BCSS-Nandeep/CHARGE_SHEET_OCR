@@ -47,7 +47,13 @@ class IrStandardService:
             client = self.client()
         except VlmError as exc:
             return str(exc)
-        return None if client.is_up() else f"VLM server at {self.settings.llm_base_url} is not reachable"
+        if not client.is_up():
+            # Covers unreachable server and the process circuit-breaker after repeated 500s.
+            return (
+                f"VLM server at {self.settings.llm_base_url} is not reachable "
+                "(or circuit open after repeated failures)"
+            )
+        return None
 
     # ------------------------------------------------------------------
 

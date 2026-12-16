@@ -32,6 +32,75 @@ def _read_env_file(path: Path) -> Dict[str, str]:
     return values
 
 
+def merged_batch_env() -> Dict[str, str]:
+    """``.env`` + ``.env.batch`` then process env (process wins). Used by workers/runner."""
+    return {
+        **_read_env_file(ROOT / ".env"),
+        **_read_env_file(ROOT / ".env.batch"),
+        **_read_env_file(ROOT / "ocr_batch" / ".env.batch"),
+        **{k: v for k, v in os.environ.items() if isinstance(v, str)},
+    }
+
+
+# Keys the IR/CS app Settings must see even when the worker cwd is vendor/ (no local .env).
+_WORKER_ENV_KEYS = (
+    "OCR_ENABLED",
+    "OCR_LANG",
+    "OCR_DPI",
+    "OCR_MIN_TEXT_CHARS",
+    "OCR_REMOTE_URL",
+    "OCR_SERVICE_TOKEN",
+    "OCR_REMOTE_TIMEOUT_SECONDS",
+    "OCR_ACCEPT_MIN_CONFIDENCE",
+    "OCR_ENABLE_MKLDNN",
+    "PPSTRUCTURE_ENABLED",
+    "DOCLING_ENABLED",
+    "VL_ENABLED",
+    "VLM_ENABLED",
+    "VLM_BASE_URL",
+    "VLM_MODEL",
+    "VLM_API_KEY",
+    "VLM_TRANSCRIBE_ENGINE",
+    "VLM_FALLBACK_ENGINE",
+    "VLM_TIMEOUT_SECONDS",
+    "VLM_CONNECT_TIMEOUT_SECONDS",
+    "VLM_MAX_RETRIES",
+    "VLM_TRANSCRIBE_MAX_TOKENS",
+    "VLM_MAP_MAX_TOKENS",
+    "VLM_MAX_IMAGE_SIDE",
+    "VLM_ABORT_AFTER_FAILURES",
+    "VLM_DOCUMENT_BUDGET_SECONDS",
+    "LLM_ENABLED",
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "LLM_API_KEY",
+    "LLM_ALLOW_EXTERNAL",
+    "IR_STANDARD_ENABLED",
+    "VLM_PAGE_MAX_TOKENS",
+    "VLM_SECTION_MAX_TOKENS",
+    "VLM_DPI",
+    "NETWORK_ALLOWLIST",
+    "ALLOW_EXTERNAL_NETWORK",
+    "OFFLINE_MODE",
+)
+
+
+def apply_worker_service_env(dest: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Copy OCR/VLM/LLM settings from batch env files into ``dest`` (default: os.environ).
+
+    Charge-sheet workers run with cwd ``vendor/charge_sheet_ocr``, so pydantic's
+    relative ``env_file=.env`` does not see the repo root ``.env`` / ``.env.batch``.
+    Without this, ``OCR_REMOTE_URL`` and ``VLM_BASE_URL`` stay empty and scanned
+    PDFs fail in under a second with ``no usable text``.
+    """
+    target = dest if dest is not None else os.environ
+    merged = merged_batch_env()
+    for key in _WORKER_ENV_KEYS:
+        if key in merged and merged[key] != "":
+            target[key] = merged[key]
+    return target
+
+
 def _int(env: Dict[str, str], key: str, default: int) -> int:
     try:
         return int(env.get(key) or default)
@@ -161,13 +230,7 @@ def _default_cs_python() -> str:
 
 def load_settings(overrides: Optional[Dict[str, str]] = None) -> BatchSettings:
     # settings: <repo>/.env, then .env.batch / ocr_batch/.env.batch; process environment wins
-    env: Dict[str, str] = {
-        **_read_env_file(ROOT / ".env"),
-        **_read_env_file(ROOT / ".env.batch"),
-        **_read_env_file(ROOT / "ocr_batch" / ".env.batch"),
-        **os.environ,
-        **(overrides or {}),
-    }
+    env: Dict[str, str] = {**merged_batch_env(), **(overrides or {})}
     cpus = os.cpu_count() or 4
     data_dir = Path(env.get("BATCH_DATA_DIR") or ROOT / "data" / "batch").resolve()
     base = (env.get("FILE_SERVER_BASE_URL") or DEFAULT_FILE_SERVER_BASE).strip().rstrip("/") + "/"

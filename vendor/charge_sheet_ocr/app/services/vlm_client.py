@@ -241,6 +241,14 @@ class VlmClient:
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
+            # Ollama OpenAI shim: curb vision-model token loops (HTTP 500 "token repeat limit").
+            "options": {
+                "temperature": temperature,
+                "repeat_penalty": 1.35,
+                "presence_penalty": 0.4,
+                "frequency_penalty": 0.2,
+                "num_predict": max_tokens,
+            },
         }
         if response_format is not None:
             body["response_format"] = response_format

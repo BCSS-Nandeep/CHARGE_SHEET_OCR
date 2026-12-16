@@ -31,8 +31,11 @@ def add_local(store: JobStore, kind: str, folder: Path) -> int:
 
 
 def _env_for_workers(settings: BatchSettings, n_workers: int) -> Dict[str, str]:
+    from ocr_batch.config import apply_worker_service_env
+
     threads = str(max(1, settings.cpu_budget // max(1, n_workers)))
     env = dict(os.environ)
+    apply_worker_service_env(env)  # OCR_REMOTE / VLM / LLM from .env.batch (CS cwd has no .env)
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "CPU_NUM_THREADS"):
         env[k] = threads
     env["PYTHONIOENCODING"] = "utf-8"
@@ -50,7 +53,8 @@ def _spawn(kind: str, name: str, settings: BatchSettings, env: Dict[str, str]) -
     else:
         cmd = [settings.cs_python, "-m", "ocr_batch.cs_worker", "--id", name]
         cwd = CS_DIR
-        e = {**env, "PYTHONPATH": str(ROOT)}
+        # Vendored charge_sheet ``app`` must precede repo-root IR ``app``.
+        e = {**env, "PYTHONPATH": os.pathsep.join((str(CS_DIR), str(ROOT)))}
     return subprocess.Popen(cmd, cwd=str(cwd), env=e, stdout=out, stderr=subprocess.STDOUT)
 
 

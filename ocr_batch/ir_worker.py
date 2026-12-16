@@ -26,8 +26,11 @@ from ocr_batch.config import load_settings  # noqa: E402  (stdlib only; safe bef
 
 def _prepare_env(settings, worker_id: str) -> None:
     """Settings of the IR_OCR app for a batch worker. Environment variables win over its .env file."""
+    from ocr_batch.config import apply_worker_service_env
+
     work = settings.work_dir / worker_id
     work.mkdir(parents=True, exist_ok=True)
+    apply_worker_service_env()
     os.environ["IR_STANDARD_ENABLED"] = "true" if settings.ir_use_vlm else "false"
     os.environ["LLM_ENABLED"] = "true" if settings.ir_use_vlm else os.environ.get("LLM_ENABLED", "false")
     os.environ.setdefault("PPSTRUCTURE_ENABLED", "false")  # the audit found PP-Structure never reaches the fields

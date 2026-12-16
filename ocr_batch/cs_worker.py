@@ -25,12 +25,21 @@ _extractor = None
 
 
 def _prepare_env(settings, worker_id: str) -> None:
+    from ocr_batch.config import apply_worker_service_env
+
     work = settings.work_dir / worker_id
     work.mkdir(parents=True, exist_ok=True)
+    # Repo-root .env.batch → process env (this process cwd is vendor/charge_sheet_ocr).
+    apply_worker_service_env()
     os.environ.setdefault("PPSTRUCTURE_ENABLED", "false")
     os.environ["DOCLING_ENABLED"] = "false"  # its assist saves a one-page copy of the PDF to a temp file: nothing of the original goes to disk
-    # the vendored .env switches the vision model on; on a CPU it needs minutes per page, so it is opt-in here
+    # Opt-in VLM; charge sheets use Paddle (remote gpu_ocr) for page OCR — VLM page-OCR
+    # contends with IR on a single Ollama slot and was failing scanned COURT PDFs in <1s
+    # when OCR_REMOTE_URL never reached this process.
     os.environ["VLM_ENABLED"] = "true" if settings.cs_use_vlm else "false"
+    if settings.cs_use_vlm:
+        os.environ.setdefault("VLM_TRANSCRIBE_ENGINE", "paddleocr")
+        os.environ.setdefault("VLM_FALLBACK_ENGINE", "paddleocr")
     os.environ["UPLOAD_DIR"] = str(work / "uploads")
     os.environ["RETENTION_DAYS"] = "0"
     os.environ["STORE_PAGE_TEXT"] = "false"
