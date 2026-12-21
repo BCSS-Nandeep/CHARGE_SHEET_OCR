@@ -25,8 +25,8 @@ updates = {
     "BATCH_OUTPUT_DIR": sys.argv[3],
     "BATCH_IR_PYTHON": sys.argv[4],
     "CS_WORKER_PYTHON": sys.argv[4],
-    "BATCH_IR_WORKERS": "2",
-    "BATCH_CS_WORKERS": "2",  # keep moderate while sharing GPU with vLLM
+    "BATCH_IR_WORKERS": "6",  # GPU host has ~16 cores / high idle; vLLM max_num_seqs=12
+    "BATCH_CS_WORKERS": "6",
     "BATCH_AUTO_PERSIST": "yes",
     "BATCH_ALLOW_DB_WRITES": "yes",
     "BATCH_IR_USE_VLM": "true",
@@ -83,7 +83,7 @@ pkill -f 'ocr_batch.ir_worker' 2>/dev/null || true
 pkill -f 'ocr_batch.cs_worker' 2>/dev/null || true
 sleep 1
 
-nohup "$PY" -m ocr_batch run --ir-workers 2 --cs-workers 2 \
+nohup "$PY" -m ocr_batch run --ir-workers 6 --cs-workers 6 \
   > "$ROOT/logs/batch_run_prod.log" 2>&1 &
 echo $! > "$ROOT/logs/batch_run_prod.pid"
 echo "PID $(cat "$ROOT/logs/batch_run_prod.pid")"

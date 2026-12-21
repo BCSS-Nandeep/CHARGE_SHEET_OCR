@@ -41,8 +41,9 @@ source "$VLLM_DIR/bin/activate"
 # Blackwell (sm_120): FA2 bundled PTX can hit cudaErrorUnsupportedPtxVersion —
 # prefer TORCH_SDPA + enforce-eager; OCR pipeline needs images only (no video).
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
-GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.35}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
+# KV cache was ~1% at 4 seqs; raise util slightly for more concurrent CS/IR VLM calls.
+GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.40}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-12}"
 export VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-TORCH_SDPA}"
 
 echo "starting vLLM $MODEL_ID on ${HOST}:${PORT} backend=$VLLM_ATTENTION_BACKEND"

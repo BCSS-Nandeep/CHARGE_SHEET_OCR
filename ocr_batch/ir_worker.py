@@ -80,6 +80,7 @@ def process_ir(ctx):
         pipeline = "ir_vlm"
         if standard is None:
             warnings.append("VLM mapping unavailable; rule reader used")
+            warnings.extend(list(data.extraction_warnings or [])[:20])
     else:
         standard = None
 
@@ -92,20 +93,41 @@ def process_ir(ctx):
             raw_text = markdown
             standard = rule_map_markdown(markdown, "docx_native", ctx.progress)
         else:
-            ex = _get_extractor()
-            data = ex.process(ctx.doc, progress=ctx.progress)
-            payload = data.model_dump(mode="json")
-            pages = len(data.page_summaries)
-            ocr_status = data.extraction_status.value
-            raw_text = _page_text(ex)
-            raw_doc = ex.last_raw.model_dump(mode="json")
-            warnings.extend(list(data.extraction_warnings)[:20])
-            pipeline = "ir_ocr_pdf"
-            if ocr_status == "failed" or not raw_text.strip():
-                return Outcome("failed", {"processing": {"pipeline": pipeline, "status": "failed", "pages": pages,
-                                                         "warnings": warnings}},
-                               pages=pages, error="no usable text could be read", summary={"status": "failed"})
-            standard = rule_map_markdown(raw_text, "pdf_text", ctx.progress)
+            # VLM path already called ExtractionService once — reuse that result; avoid a second full OCR pass.
+            already_processed = settings.ir_use_vlm and payload is not None
+            if not already_processed:
+                ex = _get_extractor()
+                data = ex.process(ctx.doc, progress=ctx.progress)
+                payload = data.model_dump(mode="json")
+                pages = len(data.page_summaries)
+                ocr_status = data.extraction_status.value
+                raw_text = _page_text(ex)
+                raw_doc = ex.last_raw.model_dump(mode="json")
+                warnings.extend(list(data.extraction_warnings)[:20])
+                pipeline = "ir_ocr_pdf"
+            if ocr_status == "failed" or not (raw_text or "").strip():
+                rescued = _vlm_rescue_empty_ocr(ctx, warnings)
+                if rescued is not None:
+                    standard, raw_text, pages, payload = rescued
+                    pipeline = "ir_vlm_empty_ocr_rescue"
+                    ocr_status = "partial"
+                else:
+                    return Outcome(
+                        "failed",
+                        {
+                            "processing": {
+                                "pipeline": pipeline or "ir_ocr_pdf",
+                                "status": "failed",
+                                "pages": pages,
+                                "warnings": warnings,
+                            }
+                        },
+                        pages=pages,
+                        error="no usable text could be read",
+                        summary={"status": "failed"},
+                    )
+            else:
+                standard = rule_map_markdown(raw_text, "pdf_text", ctx.progress)
 
     # Hard gate: also cover the VLM path, which may not have run the rule reader's section check.
     gate = wrong_document_gate(raw_text)
@@ -200,6 +222,66 @@ def extract_images_ir(ctx, result):
 def _page_text(extractor) -> str:
     texts = getattr(extractor, "last_page_texts", {}) or {}
     return "\n\n".join(f"[page {n}]\n{t}" for n, t in sorted(texts.items()))
+
+
+def _vlm_rescue_empty_ocr(ctx, warnings: list):
+    """Last resort for glyph-OCR-empty PDFs: render pages and map via VLM vision.
+
+    Used when Paddle/remote OCR returns no usable text (dark scans, handwriting,
+    image-only pages). Returns ``(standard, raw_text, pages, payload)`` or None.
+    """
+    from app.config import get_settings
+    from app.services.ir_standard_service import IrStandardService
+    from app.services.pdf_service import PdfService
+
+    app_settings = get_settings()
+    if not (app_settings.llm_enabled or app_settings.ir_standard_enabled):
+        warnings.append("VLM empty-OCR rescue skipped: LLM/IR_STANDARD disabled")
+        return None
+
+    svc = IrStandardService()
+    try:
+        reason = svc.ready()
+        if reason:
+            warnings.append(f"VLM empty-OCR rescue unavailable: {reason}")
+            return None
+        pdf = PdfService(app_settings)
+        count = min(pdf.extract(ctx.doc).page_count, app_settings.max_pages)
+        if count < 1:
+            warnings.append("VLM empty-OCR rescue skipped: PDF has no pages")
+            return None
+        # Cap rescue cost — full long annexures are expensive; first pages usually hold identity.
+        rescue_pages = min(count, int(os.environ.get("VLM_EMPTY_OCR_MAX_PAGES", "8")))
+        ctx.progress(f"Glyph OCR empty — VLM rescue on {rescue_pages}/{count} page(s)")
+        pngs = []
+        for n in range(1, rescue_pages + 1):
+            ctx.progress(f"VLM rescue render page {n} of {rescue_pages}")
+            pngs.append(pdf.render_page_image(ctx.doc, n, dpi=app_settings.vlm_dpi))
+        standard, page_mds = svc.from_pages(pngs, ctx.progress)
+    except Exception as exc:  # noqa: BLE001 — keep job failed rather than crash worker
+        warnings.append(f"VLM empty-OCR rescue failed: {type(exc).__name__}: {exc}")
+        return None
+    finally:
+        try:
+            svc.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    raw_text = "\n\n".join(f"[page {n}]\n{md}" for n, md in enumerate(page_mds, start=1))
+    if not (raw_text or "").strip() and not standard:
+        warnings.append("VLM empty-OCR rescue returned no text")
+        return None
+    warnings.append(f"VLM empty-OCR rescue used ({rescue_pages} page(s))")
+    payload = {
+        "standard_ir": standard,
+        "extraction_status": "partial",
+        "extraction_warnings": list(warnings[-5:]),
+        "page_summaries": [
+            {"page_number": n, "text_source": "vlm", "page_status": "ocr_ok", "char_count": len(md)}
+            for n, md in enumerate(page_mds, start=1)
+        ],
+    }
+    return standard, raw_text, rescue_pages, payload
 
 
 def main(argv=None) -> int:
